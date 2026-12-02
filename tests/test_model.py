@@ -4,6 +4,7 @@ from scipy import stats
 
 from config import ContextSpec
 from src.bayesian_model import fit_nig, predict_nig, predictive_sd2, prob_exceed
+from src.evaluation import dm_test, prob_metrics, qlike_series
 from src.feature_engineering import build_features, forward_log_var, log_returns
 from src.walkforward import _ensure_kish, fit_at, kish_n, walk_forward_bayes
 
@@ -102,3 +103,22 @@ def test_walk_forward_runs_and_shapes(mkt):
 
     assert len(bp) > 100 and {"loc", "scale", "df", "y", "iv"} <= set(bp.columns)
     assert (bp["scale"] > 0).all()
+
+
+def test_walk_forward_runs_and_shapes(mkt):
+    fs = build_features(mkt, SPEC.with_(eval_every=5))
+    bp = walk_forward_bayes(fs)
+    assert len(bp) > 100 and {"loc", "scale", "df", "y", "iv"} <= set(bp.columns)
+    assert (bp["scale"] > 0).all()
+    pm = prob_metrics(bp.dropna(subset=["y"]))
+    assert 0.5 < pm["cov80"] < 0.99
+
+
+
+def test_qlike_and_dm():
+    s = pd.Series([1.0, 2.0, 3.0])
+    assert qlike_series(s, s).abs().sum() < 1e-12
+    assert (qlike_series(s * 2, s) > 0).all()
+    rng = np.random.default_rng(0)
+    a = pd.Series(rng.standard_normal(500)); b = a + 0.5
+    assert dm_test(a, b, 1)["dm"] < -5
