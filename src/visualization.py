@@ -15,9 +15,10 @@ from scipy import stats
 
 from config import FIG_DIR
 
-def _save(fig, name):
-    FIG_DIR.mkdir(parents = True, exist_ok = True)
-    path = FIG_DIR / f"{name}.png"
+def _save(fig, name, output_dir = None):
+    output_dir = FIG_DIR if output_dir is None else output_dir
+    output_dir.mkdir(parents = True, exist_ok = True)
+    path = output_dir / f"{name}.png"
     fig.tight_layout()
     fig.savefig(path, dpi = 140)
     plt.close(fig)
@@ -27,11 +28,12 @@ def _save(fig, name):
 def forecast_vs_actual(
     bp: pd.DataFrame,
     name = "forecast_vs_actual",
-    levels = (0.5, 0.9)
+    levels = (0.5, 0.9),
+    output_dir = None
 ):
     d = bp.copy()
-    fig, ax = plt.subplpots(figsize = (11, 4.5))
-    med = np.exp(d["loc" / 2]) * 100
+    fig, ax = plt.subplots(figsize = (11, 4.5))
+    med = np.exp(d["loc"] / 2) * 100
 
     for lv, a in zip(levels, (0.35, 0.18)):
         q = stats.t.ppf(0.5 + lv / 2, d["df"]) * d["scale"]
@@ -54,10 +56,10 @@ def forecast_vs_actual(
     ax.legend(ncol = 5, fontsize = 8, loc = "upper right")
     ax.set_title("Forward realized vol: forecast vs outcome")
 
-    return _save(fig, name)
+    return _save(fig, name, output_dir)
 
 
-def calibration(bp: pd.DataFrame, name = "calibration"):
+def calibration(bp: pd.DataFrame, name = "calibration", output_dir = None):
     d = bp.dropna(subset = ["y"])
     z = (d["y"] - d["loc"]) / d["scale"]
     pit = stats.t.cdf(z, d["df"])
@@ -65,7 +67,7 @@ def calibration(bp: pd.DataFrame, name = "calibration"):
     cov = [(z.abs() <= stats.t.ppf(0.5 + l / 2, d["df"])).mean() for l in lv]
 
     fig, ax = plt.subplots(1, 2, figsize = (10, 4))
-    ax[0].plot(lv, cov, "0-")
+    ax[0].plot(lv, cov, "o-")
     ax[0].plot([0, 1], [0, 1], "k--", lw = 0.8)
     ax[0].set_xlabel("nominal central interval")
     ax[0].set_ylabel("empirical coverage")
@@ -75,10 +77,17 @@ def calibration(bp: pd.DataFrame, name = "calibration"):
     ax[1].axhline(1, color = "k", ls = "--", lw = 0.8)
     ax[1].set_title("PIT histogram (flat = calibrated)")
 
-    return _save(fig, name)
+    return _save(fig, name, output_dir)
 
 
-def sweep_heatmap(df: pd.DataFrame, x: str, y: str, value: str = "sel_qlike", name = "sweep_heatmap"):
+def sweep_heatmap(
+    df: pd.DataFrame,
+    x: str,
+    y: str,
+    value: str = "sel_qlike",
+    name = "sweep_heatmap",
+    output_dir = None
+):
     piv = df.pivot_table(index = y, columns = x, values = value, aggfunc = "mean")
     fig, ax = plt.subplots(figsize = (1.2 * piv.shape[1] + 3, 0.6 * piv.shape[0] + 2))
     im = ax.imshow(piv.values, aspect = "auto", cmap = "viridis_r")
@@ -96,4 +105,4 @@ def sweep_heatmap(df: pd.DataFrame, x: str, y: str, value: str = "sel_qlike", na
     ax.set_title(value)
     fig.colorbar(im)
 
-    return _save(fig, name)
+    return _save(fig, name, output_dir)

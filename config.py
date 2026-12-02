@@ -23,6 +23,7 @@ PROC_DIR = ROOT / "data" / "processed"
 OUT_DIR = ROOT / "outputs"
 FIG_DIR = OUT_DIR / "figures"
 TABLE_DIR = OUT_DIR / "tables"
+RUN_DIR = OUT_DIR / "runs"
 
 TRADING_DAYS = 252
 

@@ -11,6 +11,7 @@ Skill vs 'implied' (1 - qlike/qlike_implied) is comparable across horizons.
 from __future__ import annotations
 
 import itertools
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
@@ -20,6 +21,7 @@ import pandas as pd
 from config import ContextSpec, TABLE_DIR
 from src.evaluation import bayes_log_sd2, bayes_pred_var, point_metrics, prob_metrics
 from src.feature_engineering import build_features
+from src.run_output import write_run_details
 from src.volatility_models import implied
 from src.walkforward import walk_forward_bayes
 
@@ -51,7 +53,7 @@ def _score(bp: pd.DataFrame, impl: pd.Series) -> dict:
         return {}
 
     av = np.exp(d["y"])
-    m = point_metrics(bayes_pred_var(d), av = bayes_log_sd2(d))
+    m = point_metrics(bayes_pred_var(d), av, log_sd2 = bayes_log_sd2(d))
     m.update(prob_metrics(d))
 
     mi = point_metrics(impl.reindex(d.index), av)
@@ -65,12 +67,39 @@ def run_sweep(
     mkt: pd.DataFrame,
     specs: List[ContextSpec],
     holdout_start: str = "2024-01-01",
-    verbose: bool = True
+    verbose: bool = True,
+    output_dir: Path | None = None
 ) -> pd.DataFrame:
     cache = {}
     results = []
+    trial_dirs = {}
+    trial_details = {}
+
+    if output_dir is not None:
+        output_dir.mkdir(parents = True, exist_ok = True)
 
     for k, spec in enumerate(specs):
+        trial_number = k + 1
+        trial_dir = None
+        if output_dir is not None:
+            safe_name = "".join(
+                char if char.isalnum() or char in "._-" else "_"
+                for char in (spec.name or "trial")
+            ).strip("._-")[:80] or "trial"
+            trial_dir = output_dir / f"trial_{trial_number:03d}_{safe_name}"
+            trial_dir.mkdir(parents = True, exist_ok = False)
+            trial_dirs[trial_number] = trial_dir
+            trial_details[trial_number] = {
+                "status": "running",
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "command": "sweep_trial",
+                "trial_number": trial_number,
+                "name": spec.name,
+                "holdout_start": holdout_start,
+                "spec": spec.to_dict(),
+            }
+            write_run_details(trial_dir, trial_details[trial_number])
+
         key = spec.feature_key()
         if key not in cache:
             cache[key] = build_features(mkt, spec)
@@ -86,7 +115,17 @@ def run_sweep(
         )
 
         bp = walk_forward_bayes(fs)
-        results.append((spec, bp))
+        results.append((trial_number, spec, bp))
+
+        if trial_dir is not None:
+            bp.to_csv(trial_dir / "bayes_forecasts.csv", index_label = "date")
+            trial_details[trial_number].update({
+                "status": "forecast_completed",
+                "forecast_completed_at": datetime.now(timezone.utc).isoformat(),
+                "forecast_count": len(bp),
+                "scored_forecast_count": int(bp["y"].notna().sum()),
+            })
+            write_run_details(trial_dir, trial_details[trial_number])
 
         if verbose:
             print(f"[{k + 1}/{len(specs)}] {spec.name}  ({len(bp)} forecasts)", flush = True)
@@ -94,16 +133,16 @@ def run_sweep(
     rows = []
     hs = pd.Timestamp(holdout_start)
 
-    for h in sorted({s.horizon for s, _ in results}):
-        group = [(s, b) for s, b in results if s.horizon == h]
+    for h in sorted({s.horizon for _, s, _ in results}):
+        group = [(i, s, b) for i, s, b in results if s.horizon == h]
         common = None
 
-        for _, b in group:
+        for _, _, b in group:
             idx = b.dropna(subset = ["y"]).index
             common = idx if common is None else common.intersection(idx)
 
 
-        for s, b in group:
+        for trial_number, s, b in group:
             impl = implied(mkt, s)
             b = b.loc[common]
 
@@ -131,12 +170,26 @@ def run_sweep(
 
             rows.append(row)
 
-        df = pd.DataFrame(rows)
-        return df.sort_values(["horizon", "sel_qlike"]).reset_index(drop = True)
+            if output_dir is not None:
+                trial_dir = trial_dirs[trial_number]
+                pd.DataFrame([row]).to_csv(trial_dir / "trial_metrics.csv", index = False)
+                trial_details[trial_number].update({
+                    "status": "completed",
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "common_dates": {
+                        "start": common.min().isoformat() if len(common) else None,
+                        "end": common.max().isoformat() if len(common) else None,
+                        "count": len(common),
+                    },
+                })
+                write_run_details(trial_dir, trial_details[trial_number])
+
+    df = pd.DataFrame(rows)
+    return df.sort_values(["horizon", "sel_qlike"]).reset_index(drop = True)
 
 
-def save_sweep(df: pd.DataFrame, name: str = "sweep") -> Path:
-    TABLE_DIR.mkdir(parents = True, exist_ok = True)
-    p = TABLE_DIR / f"{name}.csv"
+def save_sweep(df: pd.DataFrame, name: str = "sweep", output_dir: Path = TABLE_DIR) -> Path:
+    output_dir.mkdir(parents = True, exist_ok = True)
+    p = output_dir / f"{name}.csv"
     df.to_csv(p, index = False)
     return p
