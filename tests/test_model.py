@@ -5,6 +5,7 @@ from scipy import stats
 from config import ContextSpec
 from src.bayesian_model import fit_nig, predict_nig, predictive_sd2, prob_exceed
 from src.feature_engineering import build_features, forward_log_var, log_returns
+from src.walkforward import _ensure_kish, fit_at, kish_n, walk_forward_bayes
 
 SPEC = ContextSpec(min_train = 300, test_start = "2016-01-01", horizon = 10)
 
@@ -65,3 +66,39 @@ def test_power_tempering_widens_predictive():
 def test_prob_exceed_monotone():
     p = prob_exceed(0.0, 1.0, 10, np.array([-1.0, 0.0, 1.0]))
     assert p[0] > p[1] > p[2] and abs(p[1] - 0.5) < 1e-9
+
+
+def test_prediction_truncation_invariant(mkt):
+    """
+    The forecast made at date i is identical if all data after i is deleted.
+    """
+    i = 1300
+    fs_full = build_features(mkt, SPEC)
+    fs_cut = build_features(mkt.iloc[:i + 1], SPEC)
+    for spec in (
+        SPEC,
+        SPEC.with_(train_window = 400, half_life = 120),
+        SPEC.with_(similarity_bandwidth = 1.0),
+        SPEC.with_(regime="vix_terciles")
+    ):
+        a = build_features(mkt, spec); b = build_features(mkt.iloc[:i + 1], spec)
+        pa, pb = fit_at(a, i), fit_at(b, i)
+        qa, qb = predict_nig(pa, a.X.to_numpy()[i]), predict_nig(pb, b.X.to_numpy()[i])
+
+        assert np.allclose([qa["loc"], qa["scale"], qa["df"]], [qb["loc"], qb["scale"], qb["df"]]), spec
+
+
+def test_kish_guard():
+    w = np.zeros(500); w[:3] = 1.0; w += 1e-9
+    assert kish_n(w) < 5
+
+    w2 = _ensure_kish(w, 100)
+    assert kish_n(w2) >= 99.9
+
+
+def test_walk_forward_runs_and_shapes(mkt):
+    fs = build_features(mkt, SPEC.with_(eval_every = 5))
+    bp = walk_forward_bayes(fs)
+
+    assert len(bp) > 100 and {"loc", "scale", "df", "y", "iv"} <= set(bp.columns)
+    assert (bp["scale"] > 0).all()
