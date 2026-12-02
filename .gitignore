@@ -1,4 +1,7 @@
 # Data
 data/
 
+# Outputs
+outputs/
+
 .DS_Store
