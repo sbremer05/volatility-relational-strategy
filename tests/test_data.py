@@ -1,6 +1,6 @@
 import pytest
 from config import RAW_DIR
-from src.data_loader import load_market, load_option_panel, read_bloomberg_xlsx
+from core.data_loader import load_market, load_option_panel, read_bloomberg_xlsx
 
 pytestmark = pytest.mark.skipif(not (RAW_DIR / "SPY_data.xlsx").exists(), reason="raw data not present")
 

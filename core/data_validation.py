@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from config import TABLE_DIR, TRADING_DAYS
-from src.data_loader import load_market, load_option_panel
+from core.data_loader import load_market, load_option_panel
 
 
 def validate(write: bool = True) -> str:

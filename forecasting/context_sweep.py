@@ -18,12 +18,13 @@ from typing import Dict, List
 import numpy as np
 import pandas as pd
 
-from config import ContextSpec, TABLE_DIR
-from src.evaluation import bayes_log_sd2, bayes_pred_var, point_metrics, prob_metrics
-from src.feature_engineering import build_features
-from src.run_output import write_run_details
-from src.volatility_models import implied
-from src.walkforward import walk_forward_bayes
+from config import TABLE_DIR
+from forecasting.evaluation import bayes_log_sd2, bayes_pred_var, point_metrics, prob_metrics
+from forecasting.feature_engineering import build_features
+from forecasting.run_output import write_run_details
+from forecasting.spec import ContextSpec
+from forecasting.volatility_models import implied
+from forecasting.walkforward import walk_forward_bayes
 
 _TUPLE_FIELDS = {"rv_windows", "return_windows", "vix_change_windows", "similarity_features"}
 
@@ -155,7 +156,7 @@ def run_sweep(
                     "half_life",
                     "similarity_bandwidth",
                     "regime",
-                    "prior_decision",
+                    "prior_precision",
                     "likelihood_power",
                     "iv_source"
                 )

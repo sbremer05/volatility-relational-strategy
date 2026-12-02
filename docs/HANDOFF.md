@@ -13,9 +13,9 @@ Run `python -m pytest -q` before changing anything; `test_prediction_truncation_
 
 ## Interfaces the next stages should use
 ```python
-from src.feature_engineering import build_features      # FeatureSet(X, ctx, y, iv, fwd_vol, spec)
-from src.walkforward import walk_forward_bayes, fit_at, explain_latest
-from src.bayesian_model import predict_nig, prob_exceed  # prob_exceed(loc, scale, df, log(IV**2)) = P(RV^2 > IV^2)
+from forecasting.feature_engineering import build_features      # FeatureSet(X, ctx, y, iv, fwd_vol, spec)
+from forecasting.walkforward import walk_forward_bayes, fit_at, explain_latest
+from forecasting.bayesian_model import predict_nig, prob_exceed  # prob_exceed(loc, scale, df, log(IV**2)) = P(RV^2 > IV^2)
 bp = walk_forward_bayes(fs)   # DataFrame[loc, scale, df, y, iv] indexed by forecast date (out-of-sample)
 ```
 Signal rule to implement next: long vol if `P(RV^2 > (IV+m)^2) > conf`, short if `P(RV^2 < (IV-m)^2) > conf`, where `m` is a

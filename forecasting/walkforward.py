@@ -14,9 +14,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from config import ContextSpec
-from src.bayesian_model import Posterior, fit_nig, predict_nig
-from src.feature_engineering import FeatureSet
+from forecasting.bayesian_model import Posterior, fit_nig, predict_nig
+from forecasting.feature_engineering import FeatureSet
+from forecasting.spec import ContextSpec
 
 
 def _power(spec: ContextSpec) -> float:

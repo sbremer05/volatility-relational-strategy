@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from src.bayesian_model import predictive_mean_var, predictive_sd2
+from forecasting.bayesian_model import predictive_mean_var, predictive_sd2
 
 LEVELS = (0.50, 0.80, 0.90, 0.95)
 

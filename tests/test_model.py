@@ -2,11 +2,11 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from config import ContextSpec
-from src.bayesian_model import fit_nig, predict_nig, predictive_sd2, prob_exceed
-from src.evaluation import dm_test, prob_metrics, qlike_series
-from src.feature_engineering import build_features, forward_log_var, log_returns
-from src.walkforward import _ensure_kish, fit_at, kish_n, walk_forward_bayes
+from forecasting import ContextSpec
+from forecasting.bayesian_model import fit_nig, predict_nig, predictive_sd2, prob_exceed
+from forecasting.evaluation import dm_test, prob_metrics, qlike_series
+from forecasting.feature_engineering import build_features, forward_log_var, log_returns
+from forecasting.walkforward import _ensure_kish, fit_at, kish_n, walk_forward_bayes
 
 SPEC = ContextSpec(min_train = 300, test_start = "2016-01-01", horizon = 10)
 

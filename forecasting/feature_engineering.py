@@ -16,7 +16,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from config import ContextSpec, TRADING_DAYS
+from config import TRADING_DAYS
+from forecasting.spec import ContextSpec
 
 _EPS = 1e-10
 

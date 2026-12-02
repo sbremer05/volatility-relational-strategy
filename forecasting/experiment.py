@@ -10,11 +10,11 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from config import ContextSpec
-from src.evaluation import bayes_pred_var, compare_models, regime_table
-from src.feature_engineering import FeatureSet, build_features
-from src.volatility_models import run_benchmarks
-from src.walkforward import walk_forward_bayes
+from forecasting.evaluation import bayes_pred_var, compare_models, regime_table
+from forecasting.feature_engineering import FeatureSet, build_features
+from forecasting.spec import ContextSpec
+from forecasting.volatility_models import run_benchmarks
+from forecasting.walkforward import walk_forward_bayes
 
 
 @dataclass

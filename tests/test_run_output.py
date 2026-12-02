@@ -3,11 +3,10 @@ import json
 import numpy as np
 import pandas as pd
 
-from config import ContextSpec
-from src import context_sweep
-from src.feature_engineering import FeatureSet
-from src.run_output import create_run_dir, write_run_details
-from src.visualization import calibration, forecast_vs_actual
+from forecasting import ContextSpec, context_sweep
+from forecasting.feature_engineering import FeatureSet
+from forecasting.run_output import create_run_dir, write_run_details
+from forecasting.visualization import calibration, forecast_vs_actual
 
 
 def test_run_directories_are_unique_and_details_are_json(tmp_path):

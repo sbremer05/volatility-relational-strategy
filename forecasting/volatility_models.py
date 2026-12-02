@@ -13,8 +13,9 @@ import numpy as np
 import pandas as pd
 from arch import arch_model
 
-from config import ContextSpec, TRADING_DAYS
-from src.feature_engineering import (_iv_series, forward_log_var, log_returns, realized_log_var)
+from config import TRADING_DAYS
+from forecasting.feature_engineering import (_iv_series, forward_log_var, log_returns, realized_log_var)
+from forecasting.spec import ContextSpec
 
 
 def hist_rv(mkt: pd.DataFrame, spec: ContextSpec) -> pd.Series:
