@@ -1,3 +1,7 @@
+et_xmlfile
 numpy
-pandas
 openpyxl
+pandas
+python-dateutil
+tzdata
+pytest
