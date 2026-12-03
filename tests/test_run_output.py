@@ -3,7 +3,8 @@ import json
 import numpy as np
 import pandas as pd
 
-from forecasting import ContextSpec, context_sweep
+from forecasting.spec import ContextSpec
+from forecasting import context_sweep
 from forecasting.feature_engineering import FeatureSet
 from forecasting.run_output import create_run_dir, write_run_details
 from forecasting.visualization import calibration, forecast_vs_actual
