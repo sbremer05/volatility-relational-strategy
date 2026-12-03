@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date
+from datetime import date, datetime
 import json
+import math
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import pandas as pd
 
 from config import OUT_DIR, ROOT
@@ -148,8 +152,16 @@ def _load_daily_inputs(horizon: int):
     return forecasts, market
 
 
-def _save_result(result, strategy: str, cfg: TradingConfig, output_dir: Path, manifest):
-    run_dir = output_dir / f"{strategy}_{cfg.start}_{cfg.end}"
+def _save_result(
+    result,
+    strategy: str,
+    cfg: TradingConfig,
+    output_dir: Path,
+    manifest,
+    *,
+    run_label: str | None = None,
+):
+    run_dir = output_dir / f"{run_label or strategy}_{cfg.start}_{cfg.end}"
     run_dir.mkdir(parents=True, exist_ok=True)
     result["daily"].to_csv(run_dir / "daily.csv")
     result["trades"].to_csv(run_dir / "trades.csv", index=False)
@@ -162,6 +174,12 @@ def _save_result(result, strategy: str, cfg: TradingConfig, output_dir: Path, ma
                 "config": cfg.to_dict(),
                 "summary": result["summary"],
                 "data": manifest,
+                "performance_conventions": {
+                    "annualization_days": 252,
+                    "sharpe": "annualized from daily equity returns using sqrt(252), with a zero risk-free rate",
+                    "ann_return": "geometric annualized return (CAGR) using 252 trading sessions per year",
+                    "capital": "configured initial simulated equity; broker buying power and margin are not modeled",
+                },
                 "execution_assumptions": {
                     "signal_timing": "directional signals use completed minute bars; new orders cannot fill on the bar that generated them",
                     "option_price_source": "trade OHLC bars; not historical bid/ask quotes",
@@ -169,7 +187,7 @@ def _save_result(result, strategy: str, cfg: TradingConfig, output_dir: Path, ma
                     "market_making_book": "quotes persist across minutes; price/size changes beyond configured tolerances cancel and replace",
                     "resting_quote_fill": "a later bar trades through the limit; touches use mm_touch_fill_prob; gap-through fills use the bar open",
                     "marketable_when_sent": "immediate fills use the estimated data bid/ask; mm_passive is post-only",
-                    "fill_size": "bar volume is capped by mm_participation, shared in order time priority",
+                    "fill_size": "max(1, floor(bar volume * mm_participation)) contracts, shared in order time priority",
                     "not_modeled": "queue position, hidden liquidity, market impact, and buying power/margin",
                     "delta_hedging": "SPY shares rebalance on a later minute using the configured cost assumption",
                 },
@@ -183,6 +201,74 @@ def _save_result(result, strategy: str, cfg: TradingConfig, output_dir: Path, ma
     return run_dir
 
 
+def _format_width(value: float) -> str:
+    return format(value, ".12g").replace("-", "m").replace(".", "p")
+
+
+def _scenario_plan(compare: bool, strategy: str, compare_widths: list[float] | None):
+    market_makers = ("market_maker", "mm_passive")
+    if compare_widths is not None:
+        scenarios = [
+            (name, None, name)
+            for name in STRATEGIES
+            if name not in market_makers
+        ]
+        scenarios.extend(
+            (name, width, f"{name}_width_{_format_width(width)}")
+            for width in compare_widths
+            for name in market_makers
+        )
+        return scenarios
+    names = STRATEGIES if compare else (strategy,)
+    return [(name, None, name) for name in names]
+
+
+def _write_comparison(
+    rows: list[dict],
+    daily_curves: list[tuple[str, pd.DataFrame]],
+    output_dir: Path,
+    start: date,
+    end: date,
+) -> Path:
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    comparison_dir = output_dir / f"comparison_{start}_{end}_{timestamp}"
+    comparison_dir.mkdir(parents=True, exist_ok=False)
+
+    pd.DataFrame(rows).to_csv(comparison_dir / "comparison.csv", index=False)
+    daily_frames = []
+    figure, axis = plt.subplots(figsize=(12, 6))
+    for label, daily in daily_curves:
+        ordered = daily.sort_index()
+        dates = pd.to_datetime(ordered.index)
+        cumulative_pnl = ordered["day_pnl"].cumsum()
+        axis.plot(dates, cumulative_pnl, label=label)
+        daily_frames.append(
+            pd.DataFrame(
+                {
+                    "date": dates,
+                    "scenario": label,
+                    "daily_pnl": ordered["day_pnl"].to_numpy(),
+                    "cumulative_pnl": cumulative_pnl.to_numpy(),
+                    "equity": ordered["equity"].to_numpy(),
+                }
+            )
+        )
+    axis.axhline(0.0, color="black", linewidth=0.8)
+    axis.set(title="Cumulative P&L by strategy", xlabel="Date", ylabel="P&L ($)")
+    axis.grid(alpha=0.25)
+    if daily_curves:
+        axis.legend()
+    figure.tight_layout()
+    figure.savefig(comparison_dir / "cumulative_pnl.png", dpi=150)
+    plt.close(figure)
+
+    if daily_frames:
+        pd.concat(daily_frames, ignore_index=True).to_csv(
+            comparison_dir / "daily_pnl.csv", index=False
+        )
+    return comparison_dir
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=date.fromisoformat)
@@ -190,6 +276,13 @@ def main():
     parser.add_argument("--horizon", type=int, default=21)
     parser.add_argument("--strategy", choices=STRATEGIES, default="prob")
     parser.add_argument("--compare", action="store_true", help="Run all six strategies.")
+    parser.add_argument(
+        "--compare-widths",
+        type=float,
+        nargs="+",
+        metavar="MULTIPLIER",
+        help="Compare all strategies, running both market makers at each mm_uncertainty_multiplier.",
+    )
     parser.add_argument("--refresh-data", action="store_true")
     parser.add_argument("--download-only", action="store_true")
     parser.add_argument("--stock-feed", choices=("iex", "sip"), default="iex")
@@ -220,6 +313,11 @@ def main():
         parser.error(f"--end must be on or before {latest_date.isoformat()}")
     if not args.min_dte <= args.target_dte <= args.max_dte:
         parser.error("DTE values must satisfy min-dte <= target-dte <= max-dte")
+    if args.compare_widths is not None and (
+        any(not math.isfinite(width) or width < 0 for width in args.compare_widths)
+        or len(set(args.compare_widths)) != len(args.compare_widths)
+    ):
+        parser.error("--compare-widths values must be unique, finite, and non-negative")
 
     try:
         stocks, options, schedule, manifest = _ensure_history(
@@ -250,15 +348,19 @@ def main():
             parser.error(f"Unknown TradingConfig setting: {key}")
         overrides[key] = _coerce(value)
 
-    strategies = STRATEGIES if args.compare else (args.strategy,)
+    scenarios = _scenario_plan(args.compare, args.strategy, args.compare_widths)
     rows = []
-    for strategy in strategies:
+    daily_curves = []
+    for strategy, width, label in scenarios:
+        scenario_overrides = dict(overrides)
+        if width is not None:
+            scenario_overrides["mm_uncertainty_multiplier"] = width
         cfg = TradingConfig(
             strategy=strategy,
             horizon=args.horizon,
             start=args.start.isoformat(),
             end=args.end.isoformat(),
-            **overrides,
+            **scenario_overrides,
         )
         result = MinuteBarEngine(
             cfg,
@@ -270,28 +372,51 @@ def main():
             option_half_spread_bps=args.option_half_spread_bps,
             max_option_stale_minutes=args.max_option_stale_minutes,
         ).run()
-        run_dir = _save_result(result, strategy, cfg, args.output_dir, manifest)
+        run_dir = _save_result(
+            result, strategy, cfg, args.output_dir, manifest, run_label=label
+        )
+        summary = result["summary"]
         rows.append(
             {
+                "scenario": label,
                 "strategy": strategy,
-                **{
-                    key: result["summary"].get(key)
-                    for key in (
-                        "total_pnl",
-                        "sharpe",
-                        "max_drawdown",
-                        "n_trades",
-                        "win_rate",
-                        "costs_total",
-                        "pnl_gamma",
-                        "pnl_theta",
-                        "pnl_vega",
-                    )
-                },
+                "mm_uncertainty_multiplier": (
+                    cfg.mm_uncertainty_multiplier
+                    if strategy in ("market_maker", "mm_passive")
+                    else None
+                ),
+                "configured_starting_capital": cfg.capital,
+                "broker_margin_required": None,
+                "capital_requirement_note": "Broker buying power and margin are not modeled.",
+                **summary,
+                "total_return_pct": 100.0 * summary.get("total_return", float("nan")),
+                "annualized_return_pct": 100.0 * summary.get("ann_return", float("nan")),
+                "annualized_sharpe": summary.get("sharpe"),
+                "annualized_vol_pct": 100.0 * summary.get("ann_vol", float("nan")),
+                "max_drawdown_pct": 100.0 * summary.get("max_drawdown", float("nan")),
                 "output": str(run_dir),
             }
         )
-    print(pd.DataFrame(rows).set_index("strategy").round(3).to_string())
+        daily_curves.append((label, result["daily"].copy()))
+
+    comparison_dir = _write_comparison(
+        rows, daily_curves, args.output_dir, args.start, args.end
+    )
+    table_columns = [
+        "strategy",
+        "mm_uncertainty_multiplier",
+        "configured_starting_capital",
+        "total_pnl",
+        "total_return_pct",
+        "annualized_return_pct",
+        "annualized_sharpe",
+        "max_drawdown_pct",
+        "n_trades",
+        "n_fills",
+        "costs_total",
+    ]
+    print(pd.DataFrame(rows).set_index("scenario")[table_columns].round(3).to_string())
+    print(f"\nComparison files: {comparison_dir}")
 
 
 if __name__ == "__main__":

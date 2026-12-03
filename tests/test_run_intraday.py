@@ -3,7 +3,12 @@ from datetime import date
 
 import pandas as pd
 
-from run_intraday import _default_date_range, _save_result
+from run_intraday import (
+    _default_date_range,
+    _save_result,
+    _scenario_plan,
+    _write_comparison,
+)
 from trading.alpaca_history import latest_completed_weekday
 from trading.config import TradingConfig
 
@@ -52,3 +57,39 @@ def test_save_result_writes_fills_and_book_assumptions(tmp_path):
     assumptions = json.loads((run_dir / "summary.json").read_text())["execution_assumptions"]
     assert "persist across minutes" in assumptions["market_making_book"]
     assert "mm_touch_fill_prob" in assumptions["resting_quote_fill"]
+
+
+def test_compare_widths_runs_directional_baselines_and_both_market_makers():
+    scenarios = _scenario_plan(False, "prob", [0.1, 0.5])
+
+    assert [scenario[0] for scenario in scenarios] == [
+        "prob",
+        "point",
+        "always_short",
+        "always_long",
+        "market_maker",
+        "mm_passive",
+        "market_maker",
+        "mm_passive",
+    ]
+    assert [scenario[1] for scenario in scenarios[4:]] == [0.1, 0.1, 0.5, 0.5]
+
+
+def test_write_comparison_persists_metrics_daily_pnl_and_plot(tmp_path):
+    daily = pd.DataFrame(
+        {"day_pnl": [10.0, -4.0], "equity": [100010.0, 100006.0]},
+        index=pd.to_datetime(["2025-01-02", "2025-01-03"]),
+    )
+
+    output = _write_comparison(
+        [{"scenario": "market_maker_width_0p5", "total_pnl": 6.0}],
+        [("market_maker_width_0p5", daily)],
+        tmp_path,
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+    )
+
+    assert pd.read_csv(output / "comparison.csv")["total_pnl"].tolist() == [6.0]
+    saved_daily = pd.read_csv(output / "daily_pnl.csv")
+    assert saved_daily["cumulative_pnl"].tolist() == [10.0, 6.0]
+    assert (output / "cumulative_pnl.png").stat().st_size > 0

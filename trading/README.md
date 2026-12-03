@@ -2,6 +2,10 @@
 
 Separate from `forecasting/` (the learned model) and `options/` (Black-Scholes, chain, Greeks). No straddles.
 
+The strategy descriptions below initially refer to the daily `run_trading.py`
+engine. The intraday `run_intraday.py` strategies use a separate minute-bar
+simulation, described in their own section.
+
 * **Long vol** = BUY one call (fill at ask), SHORT `delta*100*n` shares. **Short vol** = SELL the call (fill at bid), BUY the shares.
 * Hedge is recomputed daily from `options.black_scholes.bs_greeks` at the smile IV and rebalanced when off by >= `hedge_min_shares`.
 * Signal (`signal.py`): `P(RV^2 > (IV+m)^2) >= conf_long` -> long; `P(RV^2 < (IV-m)^2) >= conf_short` -> short.
@@ -51,8 +55,9 @@ hedges are also scheduled for a later minute.
 
 ```bash
 python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare
+python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare-widths 0.1 0.25 0.5 1.0
 python run_intraday.py --download-only --start 2025-01-01 --end 2025-06-30
-python run_intraday.py --strategy market_maker --set uncertainty_multiplier=1.5
+python run_intraday.py --strategy market_maker --set mm_uncertainty_multiplier=1.5
 python -m pytest tests/test_alpaca_history.py tests/test_intraday_engine.py -q
 ```
 
@@ -68,6 +73,23 @@ a signed OPRA agreement. Use `--refresh-data` to replace the cache. Results are
 saved under `outputs/intraday_runs/`.
 
 ### Intraday simulated-book market making (`market_maker`, `mm_passive`)
+
+* **`prob`** uses the forecast distribution: it buys or sells volatility only
+  when the modeled probability clears the corresponding confidence threshold.
+  Position sizing grows with confidence. **`point`** instead compares one
+  point forecast of fair volatility with market IV, requiring the configured
+  `point_delta` edge; it does not use probability thresholds. These are
+  directional strategies, not two-sided market makers.
+* **`market_maker`** continuously quotes both sides around modeled fair vol,
+  with width increasing as forecast uncertainty increases. It can immediately
+  trade at the estimated market bid/ask if a newly posted quote is marketable.
+  **`mm_passive`** uses the same forecast-centered, uncertainty-scaled quote
+  book, but is post-only and will not take liquidity when posting.
+* `mm_uncertainty_multiplier` controls the intraday width sensitivity for both
+  market makers; `min_quote_half_spread_vol_pts` sets the minimum half-width.
+  `--compare-widths` runs `prob`, `point`, `always_short`, and `always_long`
+  once each, plus both market makers at every requested multiplier. History is
+  loaded/downloaded once per command and reused across those simulations.
 
 Quotes rest in a simulated order book across minute bars. The event order is
 deliberate: already-resting quotes are checked against each new bar before the
@@ -87,6 +109,20 @@ estimated data bid/ask. A quote cannot fill from the same bar that created it.
   existing inventory before opening new exposure.
 * `fills.csv` records fill time, source, age, price, reference, limit, and size;
   the summary reports fills and book activity.
+
+Every run saves `daily.csv`, `trades.csv`, `signals.csv`, `fills.csv`, and
+`summary.json` under its strategy output directory. Compare commands also save
+a timestamped folder under `outputs/intraday_runs/` containing `comparison.csv`,
+long-form `daily_pnl.csv`, and `cumulative_pnl.png`. The comparison includes the
+configured starting capital, total return, geometric annualized return, and
+annualized Sharpe ratio. Sharpe is computed from daily equity returns with a
+zero risk-free rate and the conventional `sqrt(252)` annualization factor;
+annualized return is CAGR using 252 trading sessions per year.
+
+The configured starting capital is the simulation's initial equity, not a
+broker margin estimate. Buying power and margin are not modeled, so actual
+capital requirements—especially for short calls—cannot be inferred from these
+backtests.
 
 This remains an approximation, not a full market simulation or evidence of
 trading performance. Alpaca option minute bars are trade OHLC, not historical
