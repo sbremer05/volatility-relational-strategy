@@ -38,3 +38,11 @@ Options pricing is implemented in `options/black_scholes.py`; `options/chain.py`
 * Decay (`half_life`) and short rolling windows hurt out-of-sample; expanding windows were best on both periods.
 * Sweep winner on `sel_*` did not hold up on `hold_*`; treat single-context "wins" skeptically.
 * Forecasts begin ~late 2018 (SPY IV starts Dec 2016 + 252d drawdown + `min_train=500`).
+
+
+## Update 2026-12-02 (market-maker stage)
+* `trading/mm.py` + `strategy=mm_passive`: passive, delta-neutral vol quoting. Diagnosis and results: `docs/STRATEGY_REPORT.md`.
+* Finding: forecast adds no edge over IV (probabilities flat vs outcomes, corr +0.02). `mm_model_weight` must stay 0.
+* mm_passive P&L = assumed spread capture; measure real fill/adverse selection via `paper/` logs before believing it.
+* `paper/` = IBKR paper runner (dry-run default, guards, mock-tested; IBKRGateway untested against live TWS).
+* Engine fixes: kill-switch reset, hard stop, FIFO netting for mm_passive.

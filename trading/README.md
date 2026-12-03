@@ -24,6 +24,12 @@ Separate from `forecasting/` (the learned model) and `options/` (Black-Scholes, 
 * Per-day P&L attribution in `daily.csv`: `pnl_delta` (option delta + hedge), `pnl_gamma`, `pnl_theta`, `pnl_vega`, `pnl_resid`, costs. Tested to reconcile to equity change.
   `trades.pnl_est` is an ideal-delta-hedged option estimate and does not allocate actual hedge P&L/costs per trade; use portfolio equity for realized strategy performance.
 
+* **`mm_passive`** (recommended structure; see docs/STRATEGY_REPORT.md): quotes at the market, widened by relative forecast uncertainty,
+  ask side extra-wide under stress, center = market mid (model weight 0 by default), inventory skew, FIFO netting of opposite fills,
+  delta hedged with shares. Fill model is an ASSUMPTION (`mm_fill_prob`, `mm_adverse_vol_pts`): its P&L is spread capture, not forecast skill.
+  Sweeps: `python -m trading.sweep adverse|fill|spread|width|inventory|weight`. Diagnostics: `python -m trading.diagnose`.
+* Kill switch: halts new trades for `halt_days` after a `dd_kill` drawdown and re-baselines the peak when the halt ends; `max_total_loss` is a permanent stop.
+
 ## Run
 ```
 python main.py forecast --horizon 21                  # once: writes outputs/tables/bayes_forecasts_h21.csv
