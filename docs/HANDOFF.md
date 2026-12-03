@@ -13,21 +13,24 @@ Run `python -m pytest -q` before changing anything; `test_prediction_truncation_
 
 ## Interfaces the next stages should use
 ```python
-from forecasting.feature_engineering import build_features      # FeatureSet(X, ctx, y, iv, fwd_vol, spec)
-from forecasting.walkforward import walk_forward_bayes, fit_at, explain_latest
-from forecasting.bayesian_model import predict_nig, prob_exceed  # prob_exceed(loc, scale, df, log(IV**2)) = P(RV^2 > IV^2)
+from src.feature_engineering import build_features      # FeatureSet(X, ctx, y, iv, fwd_vol, spec)
+from src.walkforward import walk_forward_bayes, fit_at, explain_latest
+from src.bayesian_model import predict_nig, prob_exceed  # prob_exceed(loc, scale, df, log(IV**2)) = P(RV^2 > IV^2)
 bp = walk_forward_bayes(fs)   # DataFrame[loc, scale, df, y, iv] indexed by forecast date (out-of-sample)
 ```
 Signal rule to implement next: long vol if `P(RV^2 > (IV+m)^2) > conf`, short if `P(RV^2 < (IV-m)^2) > conf`, where `m` is a
 cost margin in vol points. Compare against point-forecast rules (`f > IV*(1+delta)`) from the benchmarks, to show whether
 *uncertainty* adds value beyond the point forecast.
 
-## Planned next stages (not started)
-1. `options_pricing.py`: Black-Scholes price/Greeks/implied vol (with dividend yield `q`); validate against `iv_bbg` in `options_panel.csv`.
-2. `signal_generation.py`: rules above; threshold sensitivity.
-3. `backtester.py`: one engine, two quote sources: *synthetic* (BS at SPY IV +/- half-spread) over 2017-2026, and *real* (the 8 contracts).
-   Non-overlapping trades held `h` days; daily delta hedge; P&L attribution (delta/gamma/theta/vega/residual); costs.
-4. `ibkr_paper.py` (ib_async): paper-only guards (port 7497/4002, account prefix DU), human approval, logging, CSV fallback.
+## Options layer and planned next stages
+Options pricing is implemented in `options/black_scholes.py`; `options/chain.py` builds the enriched chain and selects a single valid call nearest the forward, without requiring a put.
+
+1. `signal_generation.py`: rules above; threshold sensitivity.
+2. `backtester.py`: one engine for a **long call + short underlying** gamma scalp, with two quote sources:
+   *synthetic* (BS at SPY IV +/- half-spread) over 2017-2026, and *real* (the 8 contracts). Select a valid call
+   nearest the forward without requiring a put; hedge with `-call_delta * multiplier` shares and rebalance daily.
+   Use non-overlapping trades held `h` days; report P&L attribution (delta/gamma/theta/vega/residual) and costs.
+3. `ibkr_paper.py` (ib_async): paper-only guards (port 7497/4002, account prefix DU), human approval, logging, CSV fallback.
 
 ## Known limitations / honest findings so far
 * Implied vol is a very strong baseline. At the tenor-matched horizon (21d) the Bayes model ties it on log-scale error and

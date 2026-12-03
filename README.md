@@ -6,7 +6,7 @@ Quantitative research into context-dependent implied vs. realized volatility rel
 
 Learns, from Bloomberg history, how much SPY will realize over the next *h* trading days **given today's
 market context**, and returns a full predictive *distribution* (not just a number). That distribution is what
-later stages (signals, delta-hedged straddles, IBKR paper trading) will consume, via
+later stages (signals, a long-call delta-hedged gamma scalp, IBKR paper trading) will consume, via
 `P(realized variance > implied variance)`.
 
 **Status:** data pipeline + forecasting model + evaluation + context sweeps are done and tested.
