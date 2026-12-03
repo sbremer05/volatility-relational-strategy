@@ -25,6 +25,24 @@ class AlpacaHistoryError(RuntimeError):
     """Raised when Alpaca data cannot be retrieved or validated."""
 
 
+def latest_completed_weekday(today: date | None = None) -> date:
+    latest = (today or date.today()) - timedelta(days=1)
+    while latest.weekday() >= 5:
+        latest -= timedelta(days=1)
+    return latest
+
+
+def _validate_history_range(start: date, end: date) -> None:
+    if start > end:
+        raise ValueError("start must be on or before end")
+    latest = latest_completed_weekday()
+    if end > latest:
+        raise ValueError(
+            "Historical data requests must end on or before the latest completed "
+            f"weekday ({latest.isoformat()}); same-day and future data are not requested."
+        )
+
+
 def _utc_midnight(day: date) -> str:
     return datetime.combine(day, time.min, tzinfo=timezone.utc).isoformat().replace(
         "+00:00", "Z"
@@ -112,6 +130,7 @@ class AlpacaHistoryClient:
         *,
         feed: str = "iex",
     ) -> pd.DataFrame:
+        _validate_history_range(start, end)
         rows = self._pages(
             f"{self.data_url}/v2/stocks/bars",
             {
@@ -176,6 +195,7 @@ class AlpacaHistoryClient:
         start: date,
         end: date,
     ) -> pd.DataFrame:
+        _validate_history_range(start, end)
         if not symbols:
             return _empty_bars()
         if len(symbols) > 100:
@@ -337,8 +357,7 @@ def download_intraday_history(
     max_dte: int = 60,
     output_dir: Path = DEFAULT_HISTORY_DIR,
 ) -> dict[str, Any]:
-    if start > end:
-        raise ValueError("start must be on or before end")
+    _validate_history_range(start, end)
     if pd.Timestamp(start) < OPTIONS_HISTORY_START:
         raise ValueError(
             "Alpaca historical options data starts in February 2024; choose a later start date."

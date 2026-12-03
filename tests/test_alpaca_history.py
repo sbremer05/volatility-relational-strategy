@@ -1,10 +1,12 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
+import pytest
 
 from trading.alpaca_history import (
     AlpacaHistoryClient,
     download_intraday_history,
+    latest_completed_weekday,
     select_daily_calls,
 )
 
@@ -82,6 +84,20 @@ def test_option_bar_pages_flatten_option_symbol_mapping():
 
     assert bars.loc[0, "symbol"] == "SPY250221C00100000"
     assert "feed" not in session.requests[0][1]
+
+
+def test_bar_requests_reject_same_day_and_future_dates():
+    session = _Session([])
+    client = AlpacaHistoryClient("key", "secret", session=session)
+    latest = latest_completed_weekday()
+    requested_end = latest + timedelta(days=1)
+
+    with pytest.raises(ValueError, match="latest completed weekday"):
+        client.stock_bars("SPY", latest, requested_end)
+    with pytest.raises(ValueError, match="latest completed weekday"):
+        client.option_bars(["SPY250221C00100000"], latest, requested_end)
+
+    assert session.requests == []
 
 
 def test_daily_contract_selection_uses_first_regular_session_bar():
@@ -163,3 +179,23 @@ def test_downloader_writes_manifest_and_bar_files(tmp_path):
     assert (tmp_path / "spy_options_1min.csv").exists()
     assert (tmp_path / "selected_calls_by_session.csv").exists()
     assert (tmp_path / "manifest.json").exists()
+
+
+def test_downloader_rejects_same_day_and_future_end_before_requests(monkeypatch, tmp_path):
+    class _Client:
+        def stock_bars(self, *args, **kwargs):
+            pytest.fail("No Alpaca request should be made for a same-day end date.")
+
+    latest = date(2026, 12, 2)
+    monkeypatch.setattr(
+        "trading.alpaca_history.latest_completed_weekday",
+        lambda: latest,
+    )
+
+    with pytest.raises(ValueError, match="latest completed weekday"):
+        download_intraday_history(
+            _Client(),
+            date(2026, 12, 1),
+            date(2026, 12, 3),
+            output_dir=tmp_path,
+        )

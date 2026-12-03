@@ -56,12 +56,16 @@ python run_intraday.py --strategy market_maker --set uncertainty_multiplier=1.5
 python -m pytest tests/test_alpaca_history.py tests/test_intraday_engine.py -q
 ```
 
-By default it downloads six months through today, uses the IEX stock feed and
-Alpaca's indicative options feed, and caches CSVs under the ignored
+By default it uses a recent complete six-month cache when available; otherwise
+it requests six months through the latest completed weekday. All Alpaca minute
+bar requests reject same-day and future end dates. It uses the IEX stock feed
+and Alpaca's indicative options feed, and caches CSVs under the ignored
 `data/alpaca_intraday/` directory. Add `APCA_API_KEY_ID` and
-`APCA_API_SECRET_KEY` to the ignored `.env` file before the first download.
-Use `--refresh-data` to replace the cache. Results are saved under
-`outputs/intraday_runs/`.
+`APCA_API_SECRET_KEY` to the ignored `.env` file before downloading. Reusing a
+valid cache does not make an options-data request. A first download, refresh, or
+requested range outside the cache requires Alpaca options-data access, including
+a signed OPRA agreement. Use `--refresh-data` to replace the cache. Results are
+saved under `outputs/intraday_runs/`.
 
 This is an estimated simulation, not quote-accurate execution or proof of trading
 performance. Alpaca option minute bars are trade OHLC, not historical bid/ask quotes;

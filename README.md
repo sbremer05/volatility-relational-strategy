@@ -49,7 +49,7 @@ Tweak any context from the CLI: `python main.py forecast --horizon 10 --set trai
 Safeguard: if weights concentrate on fewer than `min_effective_obs` (150) effective observations, they are
 blended toward uniform (prevents degenerate fits from tiny kernels / short half-lives).
 
-## Loss metrics (does it need one? yes, for *evaluation and choosing contexts*)
+## Loss metrics (for *evaluation and choosing contexts*)
 The Bayesian fit itself has no tunable training loss (closed form; it is the exact posterior). A loss is needed to
 *score forecasts out-of-sample* and decide which context is best. Implemented in `src/evaluation.py`:
 * **QLIKE** (primary; on variance): `a/p - log(a/p) - 1`. Standard for volatility; punishes under-prediction more.
@@ -60,7 +60,7 @@ The Bayesian fit itself has no tunable training loss (closed form; it is the exa
 * **Diebold-Mariano test with Newey-West variance** (`dm_test`) because *h*-day targets overlap.
 Benchmarks: `implied` (IV^2), `hist_rv`, `ewma`, `har` (OLS), `garch` (GARCH(1,1)-t).
 
-## Sweeps without fooling yourself
+## Sweeps
 `run_sweep` scores every context on the same dates, in two periods: **sel_*** (test_start -> holdout_start) to
 *choose*, **hold_*** (afterwards) to *confirm once*. In the shipped example the best context on `sel_*`
 (`train_window=504`) was among the worst on `hold_*`: that is the failure this split exists to expose.

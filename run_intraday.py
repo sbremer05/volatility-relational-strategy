@@ -15,6 +15,7 @@ from trading.alpaca_history import (
     AlpacaHistoryClient,
     AlpacaHistoryError,
     download_intraday_history,
+    latest_completed_weekday,
     load_alpaca_credentials,
 )
 from trading.config import TradingConfig
@@ -45,6 +46,26 @@ def _coerce(value: str):
         except ValueError:
             pass
     return {"true": True, "false": False, "none": None}.get(value.lower(), value)
+
+
+def _default_date_range(history_dir: Path, today: date | None = None) -> tuple[date, date]:
+    end = latest_completed_weekday(today)
+
+    manifest_path = history_dir / "manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            cached_start = date.fromisoformat(manifest["start"])
+            cached_end = date.fromisoformat(manifest["end"])
+            if cached_end <= end and (end - cached_end).days <= 4:
+                start = (pd.Timestamp(cached_end) - pd.DateOffset(months=6)).date()
+                if cached_start <= start:
+                    return start, cached_end
+        except (OSError, KeyError, ValueError):
+            pass
+
+    start = (pd.Timestamp(end) - pd.DateOffset(months=6)).date()
+    return start, end
 
 
 def _load_history(history_dir: Path, start: date, end: date):
@@ -158,11 +179,9 @@ def _save_result(result, strategy: str, cfg: TradingConfig, output_dir: Path, ma
 
 
 def main():
-    today = date.today()
-    default_start = (pd.Timestamp(today) - pd.DateOffset(months=6)).date()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--start", type=date.fromisoformat, default=default_start)
-    parser.add_argument("--end", type=date.fromisoformat, default=today)
+    parser.add_argument("--start", type=date.fromisoformat)
+    parser.add_argument("--end", type=date.fromisoformat)
     parser.add_argument("--horizon", type=int, default=21)
     parser.add_argument("--strategy", choices=STRATEGIES, default="prob")
     parser.add_argument("--compare", action="store_true", help="Run all six strategies.")
@@ -182,8 +201,18 @@ def main():
     )
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
+    default_start, default_end = _default_date_range(args.history_dir)
+    args.end = args.end or default_end
+    args.start = args.start or (
+        (pd.Timestamp(args.end) - pd.DateOffset(months=6)).date()
+        if args.end != default_end
+        else default_start
+    )
     if args.start > args.end:
         parser.error("--start must be on or before --end")
+    latest_date = latest_completed_weekday()
+    if args.end > latest_date:
+        parser.error(f"--end must be on or before {latest_date.isoformat()}")
     if not args.min_dte <= args.target_dte <= args.max_dte:
         parser.error("DTE values must satisfy min-dte <= target-dte <= max-dte")
 
