@@ -1,9 +1,12 @@
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pandas as pd
+import pytest
 
 from trading.alpaca_history import (
     AlpacaHistoryClient,
+    AlpacaHistoryError,
+    _utc_end_bound,
     download_intraday_history,
     select_daily_calls,
 )
@@ -41,6 +44,43 @@ def _bar(timestamp, price):
         "v": 10,
         "n": 2,
     }
+
+
+def test_current_day_end_bound_stops_at_fifteen_minute_delay():
+    now = datetime(2026, 12, 3, 14, 59, tzinfo=timezone.utc)
+
+    assert _utc_end_bound(date(2026, 12, 3), now) == "2026-12-03T14:44:00Z"
+
+
+def test_end_bound_rejects_future_dates():
+    now = datetime(2026, 12, 3, 14, 59, tzinfo=timezone.utc)
+
+    with pytest.raises(ValueError, match="cannot be in the future"):
+        _utc_end_bound(date(2026, 12, 4), now)
+
+
+def test_option_bar_http_error_includes_endpoint_and_api_message():
+    class _ForbiddenResponse(_Response):
+        ok = False
+        status_code = 403
+        reason = "Forbidden"
+
+        def __init__(self):
+            super().__init__({"message": "OPRA agreement is not signed"})
+
+    class _ForbiddenSession:
+        def get(self, *args, **kwargs):
+            return _ForbiddenResponse()
+
+    client = AlpacaHistoryClient("key", "secret", session=_ForbiddenSession())
+
+    with pytest.raises(
+        AlpacaHistoryError,
+        match=r"/v1beta1/options/bars \(403\): OPRA agreement is not signed",
+    ):
+        client.option_bars(
+            ["SPY250221C00100000"], date(2025, 1, 2), date(2025, 1, 2)
+        )
 
 
 def test_stock_bar_pages_flatten_symbol_mapping_and_use_inclusive_dates():

@@ -31,6 +31,17 @@ def _utc_midnight(day: date) -> str:
     )
 
 
+def _utc_end_bound(day: date, now: datetime | None = None) -> str:
+    now = now or datetime.now(timezone.utc)
+    local_today = now.astimezone().date()
+    if day > local_today:
+        raise ValueError("Historical data end date cannot be in the future.")
+    if day == local_today:
+        end = (now - timedelta(minutes=15)).replace(second=0, microsecond=0)
+        return end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return _utc_midnight(day + timedelta(days=1))
+
+
 def load_alpaca_credentials() -> tuple[str, str]:
     load_dotenv(ROOT / ".env")
     key_id = os.getenv("APCA_API_KEY_ID") or os.getenv("ALPACA_API_KEY")
@@ -89,7 +100,7 @@ class AlpacaHistoryClient:
                 except ValueError:
                     detail = response.reason
                 raise AlpacaHistoryError(
-                    f"Alpaca request failed ({response.status_code})"
+                    f"Alpaca request failed for {url} ({response.status_code})"
                     + (f": {detail}" if detail else "")
                 )
             payload = response.json()
@@ -118,7 +129,7 @@ class AlpacaHistoryClient:
                 "symbols": symbol,
                 "timeframe": "1Min",
                 "start": _utc_midnight(start),
-                "end": _utc_midnight(end + timedelta(days=1)),
+                "end": _utc_end_bound(end),
                 "sort": "asc",
                 "feed": feed,
                 "adjustment": "split",
@@ -186,7 +197,7 @@ class AlpacaHistoryClient:
                 "symbols": ",".join(symbols),
                 "timeframe": "1Min",
                 "start": _utc_midnight(start),
-                "end": _utc_midnight(end + timedelta(days=1)),
+                "end": _utc_end_bound(end),
                 "sort": "asc",
             },
             "bars",
@@ -339,6 +350,8 @@ def download_intraday_history(
 ) -> dict[str, Any]:
     if start > end:
         raise ValueError("start must be on or before end")
+    if end > date.today():
+        raise ValueError("end must not be in the future")
     if pd.Timestamp(start) < OPTIONS_HISTORY_START:
         raise ValueError(
             "Alpaca historical options data starts in February 2024; choose a later start date."

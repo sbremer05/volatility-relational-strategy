@@ -50,9 +50,12 @@ python run_intraday.py --strategy market_maker --set uncertainty_multiplier=1.5
 python -m pytest tests/test_alpaca_history.py tests/test_intraday_engine.py -q
 ```
 
-By default it downloads six months through today, uses the IEX stock feed and
-Alpaca's indicative options feed, and caches CSVs under the ignored
-`data/alpaca_intraday/` directory. Add `APCA_API_KEY_ID` and
+By default it requests six months ending on the most recent completed weekday.
+If a recent cache covers the requested dates, it reuses the cached range rather
+than requesting an incomplete current day. An explicit `--end` for today is
+capped at 15 minutes before the current time; future dates are rejected. It uses
+the IEX stock feed and caches CSVs under the ignored `data/alpaca_intraday/`
+directory. Add `APCA_API_KEY_ID` and
 `APCA_API_SECRET_KEY` to the ignored `.env` file before the first download.
 Use `--refresh-data` to replace the cache. Results are saved under
 `outputs/intraday_runs/`.
@@ -76,5 +79,7 @@ capital-feasibility estimate.
 * `real`: the Bloomberg contracts (one expiry, 2027-01-15, 46-847 DTE). The call nearest the forward within `max_moneyness` is traded,
   so it is far-dated for most of the sample (vega-dominated, low gamma). Signal still compares the 21d forecast with 30d SPY IV: tenor mismatch.
 
-## Not built
-IBKR paper trading (`broker.py` has a stub). Plan: paper-only ports 7497/4002, account prefix DU, human approval, logging, CSV fallback.
+## Paper trading
+Paper and live order submission are deliberately out of scope for this branch.
+`run_intraday.py` downloads historical data and simulates fills; it does not
+connect to a brokerage account or place orders.
