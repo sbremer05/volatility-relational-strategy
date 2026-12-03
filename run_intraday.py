@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import math
 from pathlib import Path
+from time import monotonic
 
 import matplotlib
 matplotlib.use("Agg")
@@ -50,6 +51,72 @@ def _coerce(value: str):
         except ValueError:
             pass
     return {"true": True, "false": False, "none": None}.get(value.lower(), value)
+
+
+def _format_duration(seconds: float) -> str:
+    return str(timedelta(seconds=max(0, round(seconds))))
+
+
+def _progress_reporter(
+    label: str,
+    scenario_number: int,
+    scenario_count: int,
+    completed_durations: list[float],
+):
+    started = monotonic()
+    last_print = 0.0
+    last_width = 0
+    finished = False
+
+    def report(completed_bars: int, total_bars: int):
+        nonlocal last_print, last_width, finished
+        now = monotonic()
+        if (
+            completed_bars not in (0, total_bars)
+            and now - last_print < 1.0
+        ):
+            return
+
+        elapsed = now - started
+        fraction = completed_bars / total_bars if total_bars else 1.0
+        if completed_bars == total_bars and not finished:
+            completed_durations.append(elapsed)
+            finished = True
+
+        average_duration = (
+            sum(completed_durations) / len(completed_durations)
+            if completed_durations
+            else None
+        )
+        if average_duration is None:
+            remaining = "estimating"
+        else:
+            projected_duration = (
+                elapsed / fraction
+                if fraction >= 0.05
+                else average_duration
+            )
+            eta_seconds = (
+                max(0.0, projected_duration - elapsed)
+                + average_duration * (scenario_count - scenario_number)
+            )
+            remaining = _format_duration(eta_seconds)
+
+        message = (
+            f"[{scenario_number}/{scenario_count}] {label} | "
+            f"{completed_bars:,}/{total_bars:,} bars "
+            f"({fraction:.0%}) | elapsed {_format_duration(elapsed)} | "
+            f"remaining {remaining}"
+        )
+        print(
+            "\r" + message.ljust(last_width),
+            end="\n" if completed_bars == total_bars else "",
+            flush=True,
+        )
+        last_width = len(message)
+        last_print = now
+
+    return report
 
 
 def _default_date_range(history_dir: Path, today: date | None = None) -> tuple[date, date]:
@@ -183,6 +250,11 @@ def _save_result(
                 "execution_assumptions": {
                     "signal_timing": "directional signals use completed minute bars; new orders cannot fill on the bar that generated them",
                     "option_price_source": "trade OHLC bars; not historical bid/ask quotes",
+                    "option_valuation": (
+                        "American CRR binomial tree with continuous dividend yield"
+                        if cfg.exercise_style == "american"
+                        else "European Black-Scholes with continuous dividend yield"
+                    ),
                     "market_order_fill": "next eligible minute close plus/minus configured estimated half-spread",
                     "market_making_book": "quotes persist across minutes; price/size changes beyond configured tolerances cancel and replace",
                     "resting_quote_fill": "a later bar trades through the limit; touches use mm_touch_fill_prob; gap-through fills use the bar open",
@@ -221,6 +293,19 @@ def _scenario_plan(compare: bool, strategy: str, compare_widths: list[float] | N
         return scenarios
     names = STRATEGIES if compare else (strategy,)
     return [(name, None, name) for name in names]
+
+
+def _exercise_scenarios(
+    scenarios: list[tuple[str, float | None, str]],
+    exercise_style: str,
+    compare_styles: bool,
+) -> list[tuple[str, float | None, str, str]]:
+    styles = ("american", "european") if compare_styles else (exercise_style,)
+    return [
+        (*scenario, style)
+        for scenario in scenarios
+        for style in styles
+    ]
 
 
 def _write_comparison(
@@ -277,6 +362,17 @@ def main():
     parser.add_argument("--strategy", choices=STRATEGIES, default="prob")
     parser.add_argument("--compare", action="store_true", help="Run all six strategies.")
     parser.add_argument(
+        "--exercise-style",
+        choices=("american", "european"),
+        default="american",
+        help="Option valuation and Greeks; SPY options are American.",
+    )
+    parser.add_argument(
+        "--compare-exercise-styles",
+        action="store_true",
+        help="Run each planned scenario with both American and European pricing.",
+    )
+    parser.add_argument(
         "--compare-widths",
         type=float,
         nargs="+",
@@ -318,7 +414,6 @@ def main():
         or len(set(args.compare_widths)) != len(args.compare_widths)
     ):
         parser.error("--compare-widths values must be unique, finite, and non-negative")
-
     try:
         stocks, options, schedule, manifest = _ensure_history(
             args.history_dir,
@@ -342,16 +437,28 @@ def main():
         if "=" not in item:
             parser.error("--set values must be KEY=VALUE")
         key, value = item.split("=", 1)
-        if key in {"strategy", "horizon", "start", "end"}:
+        if key in {"strategy", "horizon", "start", "end", "exercise_style"}:
             parser.error(f"Use the dedicated CLI option instead of --set {key}=...")
         if key not in TradingConfig.__dataclass_fields__:
             parser.error(f"Unknown TradingConfig setting: {key}")
         overrides[key] = _coerce(value)
 
-    scenarios = _scenario_plan(args.compare, args.strategy, args.compare_widths)
+    scenarios = _exercise_scenarios(
+        _scenario_plan(args.compare, args.strategy, args.compare_widths),
+        args.exercise_style,
+        args.compare_exercise_styles,
+    )
     rows = []
     daily_curves = []
-    for strategy, width, label in scenarios:
+    completed_durations = []
+    for scenario_number, (strategy, width, label, exercise_style) in enumerate(
+        scenarios, start=1
+    ):
+        scenario_label = (
+            label
+            if label.endswith(f"_{exercise_style}")
+            else f"{label}_{exercise_style}"
+        )
         scenario_overrides = dict(overrides)
         if width is not None:
             scenario_overrides["mm_uncertainty_multiplier"] = width
@@ -360,7 +467,14 @@ def main():
             horizon=args.horizon,
             start=args.start.isoformat(),
             end=args.end.isoformat(),
+            exercise_style=exercise_style,
             **scenario_overrides,
+        )
+        progress_callback = _progress_reporter(
+            scenario_label,
+            scenario_number,
+            len(scenarios),
+            completed_durations,
         )
         result = MinuteBarEngine(
             cfg,
@@ -371,15 +485,21 @@ def main():
             schedule,
             option_half_spread_bps=args.option_half_spread_bps,
             max_option_stale_minutes=args.max_option_stale_minutes,
-        ).run()
+        ).run(progress_callback=progress_callback)
         run_dir = _save_result(
-            result, strategy, cfg, args.output_dir, manifest, run_label=label
+            result,
+            strategy,
+            cfg,
+            args.output_dir,
+            manifest,
+            run_label=scenario_label,
         )
         summary = result["summary"]
         rows.append(
             {
-                "scenario": label,
+                "scenario": scenario_label,
                 "strategy": strategy,
+                "exercise_style": exercise_style,
                 "mm_uncertainty_multiplier": (
                     cfg.mm_uncertainty_multiplier
                     if strategy in ("market_maker", "mm_passive")
@@ -397,13 +517,14 @@ def main():
                 "output": str(run_dir),
             }
         )
-        daily_curves.append((label, result["daily"].copy()))
+        daily_curves.append((scenario_label, result["daily"].copy()))
 
     comparison_dir = _write_comparison(
         rows, daily_curves, args.output_dir, args.start, args.end
     )
     table_columns = [
         "strategy",
+        "exercise_style",
         "mm_uncertainty_multiplier",
         "configured_starting_capital",
         "total_pnl",
@@ -413,6 +534,7 @@ def main():
         "max_drawdown_pct",
         "n_trades",
         "n_fills",
+        "modeled_option_marks",
         "costs_total",
     ]
     print(pd.DataFrame(rows).set_index("scenario")[table_columns].round(3).to_string())

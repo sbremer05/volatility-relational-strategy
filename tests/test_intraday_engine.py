@@ -82,6 +82,87 @@ def _intraday_fixture():
     )
 
 
+def _expiry_fixture(include_expiry_bars=False):
+    session_dates = ("2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08")
+    expiry = pd.Timestamp("2025-01-08")
+    timestamps = []
+    stock_rows = []
+    option_rows = []
+    for session_index, day in enumerate(session_dates):
+        start = pd.Timestamp(f"{day} 15:58", tz="America/New_York")
+        for minute in range(2):
+            timestamp = start + pd.Timedelta(minutes=minute)
+            spot = 100.0 + 0.1 * (session_index + minute)
+            timestamps.append(timestamp)
+            utc_timestamp = timestamp.tz_convert("UTC")
+            stock_rows.append(
+                {
+                    "timestamp": utc_timestamp,
+                    "symbol": "SPY",
+                    "open": spot,
+                    "high": spot + 0.05,
+                    "low": spot - 0.05,
+                    "close": spot,
+                    "volume": 1000,
+                    "trade_count": 10,
+                }
+            )
+            if session_index < 2 or include_expiry_bars:
+                expiration_close = expiry.tz_localize(
+                    "America/New_York"
+                ) + pd.Timedelta(hours=16)
+                maturity = (
+                    expiration_close - timestamp
+                ).total_seconds() / (365 * 86400)
+                option_price = bs_price(
+                    spot, 100.0, maturity, 0.03, 0.01, 0.25, "C"
+                )
+                option_rows.append(
+                    {
+                        "timestamp": utc_timestamp,
+                        "symbol": "SPY250108C00100000",
+                        "open": option_price,
+                        "high": option_price + 0.03,
+                        "low": max(0.01, option_price - 0.03),
+                        "close": option_price,
+                        "volume": 10,
+                        "trade_count": 2,
+                    }
+                )
+
+    forecasts = pd.DataFrame(
+        {
+            "loc": [np.log(0.25**2)],
+            "scale": [0.1],
+            "df": [10.0],
+            "iv": [0.25],
+            "y": [np.nan],
+        },
+        index=pd.to_datetime(["2024-12-31"]),
+    )
+    market = pd.DataFrame(
+        {"rate": [0.03], "div_yield": [0.01]},
+        index=pd.to_datetime(["2024-12-31"]),
+    )
+    schedule = pd.DataFrame(
+        {
+            "date": pd.to_datetime(session_dates),
+            "symbol": ["SPY250108C00100000"] * len(session_dates),
+            "expiration_date": [expiry] * len(session_dates),
+            "strike": [100.0] * len(session_dates),
+            "dte": [6, 5, 2, 1, 0],
+        }
+    )
+    return (
+        forecasts,
+        market,
+        pd.DataFrame(stock_rows),
+        pd.DataFrame(option_rows),
+        schedule,
+        timestamps,
+    )
+
+
 def test_intraday_engine_delays_orders_and_reconciles_daily_equity():
     forecasts, market, stocks, options, schedule, timestamps = _intraday_fixture()
     cfg = TradingConfig(
@@ -112,11 +193,135 @@ def test_intraday_engine_delays_orders_and_reconciles_daily_equity():
     assert result["trades"].iloc[0]["entry_date"] > timestamps[0]
     assert result["trades"].iloc[0]["contracts"] > 0
     attributed = result["daily"][
-        ["pnl_delta", "pnl_gamma", "pnl_theta", "pnl_vega", "pnl_resid"]
+        [
+            "pnl_delta",
+            "pnl_gamma",
+            "pnl_theta",
+            "pnl_vega",
+            "pnl_expiry",
+            "pnl_resid",
+        ]
     ].sum(axis=1) - result["daily"][
         ["cost_spread", "cost_fees", "cost_hedge"]
     ].sum(axis=1)
     np.testing.assert_allclose(result["daily"]["day_pnl"], attributed)
+
+
+def test_intraday_engine_can_use_american_option_pricing():
+    forecasts, market, stocks, options, schedule, _ = _intraday_fixture()
+    cfg = TradingConfig(
+        strategy="always_long",
+        horizon=1,
+        hold_days=1,
+        capital=100_000,
+        max_net_vega=100,
+        max_gross_vega=100,
+        min_days_between_entries=5,
+        hedge_min_shares=1,
+        hedge_cost_bps=0,
+        dd_kill=0.99,
+        interval_scale=1.0,
+        exercise_style="american",
+    )
+
+    result = MinuteBarEngine(
+        cfg,
+        forecasts,
+        market,
+        stocks,
+        options,
+        schedule,
+        option_half_spread_bps=0,
+    ).run()
+
+    assert result["summary"]["exercise_style"] == "american"
+    assert len(result["fills"]) > 0
+
+
+def test_stale_option_is_modeled_and_expiry_is_settled_at_intrinsic():
+    forecasts, market, stocks, options, schedule, timestamps = _expiry_fixture()
+    cfg = TradingConfig(
+        strategy="always_long",
+        horizon=1,
+        hold_days=20,
+        capital=100_000,
+        max_net_vega=100,
+        max_gross_vega=100,
+        min_days_between_entries=20,
+        hedge_min_shares=1,
+        hedge_cost_bps=0,
+        dd_kill=0.99,
+        interval_scale=1.0,
+        expiry_exit_sessions=2,
+    )
+
+    result = MinuteBarEngine(
+        cfg,
+        forecasts,
+        market,
+        stocks,
+        options,
+        schedule,
+        option_half_spread_bps=0,
+    ).run()
+
+    expired = result["trades"].query("exit_kind == 'expiry'")
+    assert len(expired) == 1
+    assert expired.iloc[0]["settlement_intrinsic"] == pytest.approx(0.5)
+    assert expired.iloc[0]["pnl_expiry"] != 0
+    assert result["summary"]["modeled_option_marks"] > 0
+    assert result["fills"].query("purpose == 'entry'")["timestamp"].max() < timestamps[4]
+
+    daily = result["daily"]
+    attributed = daily[
+        [
+            "pnl_delta",
+            "pnl_gamma",
+            "pnl_theta",
+            "pnl_vega",
+            "pnl_expiry",
+            "pnl_resid",
+        ]
+    ].sum(axis=1) - daily[["cost_spread", "cost_fees", "cost_hedge"]].sum(
+        axis=1
+    )
+    np.testing.assert_allclose(daily["day_pnl"], attributed, atol=1e-6)
+
+
+def test_new_entries_are_blocked_inside_expiry_exit_window():
+    forecasts, market, stocks, options, schedule, timestamps = _expiry_fixture(
+        include_expiry_bars=True
+    )
+    cfg = TradingConfig(
+        strategy="always_long",
+        horizon=1,
+        hold_days=20,
+        capital=100_000,
+        max_net_vega=100,
+        max_gross_vega=100,
+        min_days_between_entries=1,
+        hedge_min_shares=1,
+        hedge_cost_bps=0,
+        dd_kill=0.99,
+        interval_scale=1.0,
+        expiry_exit_sessions=2,
+    )
+
+    result = MinuteBarEngine(
+        cfg,
+        forecasts,
+        market,
+        stocks,
+        options,
+        schedule,
+        option_half_spread_bps=0,
+    ).run()
+
+    entry_fills = result["fills"].query("purpose == 'entry'")
+    assert not (entry_fills["timestamp"] >= timestamps[4]).any()
+    assert len(result["trades"]) > 0
+    assert set(result["trades"]["exit_kind"]) == {"exit"}
+    assert (result["trades"]["exit_date"] < timestamps[-1]).all()
 
 
 @pytest.mark.parametrize(
@@ -218,7 +423,7 @@ def test_market_maker_fill_rules_hold_in_the_engine():
 def test_market_maker_books_reconcile_and_nets_inventory():
     r = _run_mm()
     d = r["daily"]
-    attributed = d[["pnl_delta", "pnl_gamma", "pnl_theta", "pnl_vega", "pnl_resid"]].sum(axis=1) - d[["cost_spread", "cost_fees", "cost_hedge"]].sum(axis=1)
+    attributed = d[["pnl_delta", "pnl_gamma", "pnl_theta", "pnl_vega", "pnl_expiry", "pnl_resid"]].sum(axis=1) - d[["cost_spread", "cost_fees", "cost_hedge"]].sum(axis=1)
     np.testing.assert_allclose(d["day_pnl"], attributed, atol=1e-6)
     assert "netted" in set(r["trades"].get("exit_kind", []))                           # opposite fills net against inventory
 

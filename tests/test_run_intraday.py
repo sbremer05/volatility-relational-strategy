@@ -5,6 +5,8 @@ import pandas as pd
 
 from run_intraday import (
     _default_date_range,
+    _exercise_scenarios,
+    _progress_reporter,
     _save_result,
     _scenario_plan,
     _write_comparison,
@@ -73,6 +75,38 @@ def test_compare_widths_runs_directional_baselines_and_both_market_makers():
         "mm_passive",
     ]
     assert [scenario[1] for scenario in scenarios[4:]] == [0.1, 0.1, 0.5, 0.5]
+
+
+def test_exercise_style_comparison_expands_each_width_scenario():
+    scenarios = _scenario_plan(False, "market_maker", [0.1, 0.5])
+
+    expanded = _exercise_scenarios(scenarios, "american", True)
+
+    assert len(expanded) == 16
+    assert (
+        "market_maker",
+        0.1,
+        "market_maker_width_0p1",
+        "american",
+    ) in expanded
+    assert (
+        "market_maker",
+        0.1,
+        "market_maker_width_0p1",
+        "european",
+    ) in expanded
+
+
+def test_progress_reporter_shows_completed_bars_and_remaining_time(capsys):
+    progress = _progress_reporter("prob_american", 1, 2, [])
+
+    progress(0, 100)
+    progress(100, 100)
+
+    output = capsys.readouterr().out
+    assert "0/100 bars" in output
+    assert "100/100 bars (100%)" in output
+    assert "remaining" in output
 
 
 def test_write_comparison_persists_metrics_daily_pnl_and_plot(tmp_path):

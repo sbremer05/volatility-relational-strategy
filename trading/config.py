@@ -4,7 +4,7 @@ All trading knobs. Override from CLI: --set conf_short=0.9 --set max_net_vega=20
 
 from __future__ import annotations
 from dataclasses import dataclass, replace, asdict
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 
 @dataclass(frozen=True)
@@ -78,6 +78,8 @@ class TradingConfig:
     max_moneyness: float = 0.05        # |ln(K/F)| limit for the chosen call
     min_dte: int = 20
     max_dte: Optional[int] = None
+    expiry_exit_sessions: int = 2      # stop opening/quoting and start closing this many sessions before expiry
+    exercise_style: Literal["european", "american"] = "european"
 
     def with_(self, **kw) -> "TradingConfig":
         return replace(self, **kw)

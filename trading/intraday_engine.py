@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 
+from options.american import (
+    american_call_greeks,
+    american_call_implied_vol,
+    american_call_price,
+)
 from options.black_scholes import bs_greeks, bs_price, implied_vol
 from trading.config import TradingConfig
 from trading.mm import book_quote
@@ -74,6 +79,10 @@ class MinuteBarEngine:
             raise ValueError("option_half_spread_bps must be non-negative")
         if max_option_stale_minutes < 0:
             raise ValueError("max_option_stale_minutes must be non-negative")
+        if cfg.expiry_exit_sessions < 0:
+            raise ValueError("expiry_exit_sessions must be non-negative")
+        if cfg.exercise_style not in ("american", "european"):
+            raise ValueError("exercise_style must be 'american' or 'european'")
         self.cfg = cfg
         self.forecasts = forecasts.copy().sort_index()
         self.daily_market = daily_market.copy().sort_index()
@@ -198,17 +207,8 @@ class MinuteBarEngine:
         time_to_expiry = self._time_to_expiry(expiry, timestamp)
         dte = max(0, int(math.ceil(time_to_expiry * 365.0)))
         strike = float(contract["strike"])
-        iv = float(
-            implied_vol(
-                mid,
-                spot,
-                strike,
-                time_to_expiry,
-                rate,
-                dividend,
-                "C",
-                iters=40,
-            )
+        iv = self._option_implied_vol(
+            mid, spot, strike, time_to_expiry, rate, dividend
         )
         if not np.isfinite(iv) or iv <= 0:
             return None, bar, exact
@@ -216,10 +216,8 @@ class MinuteBarEngine:
         half_price = max(0.01, mid * self.option_half_spread_bps / 10_000.0)
         bid = max(0.0, mid - half_price)
         ask = mid + half_price
-        vega = float(
-            bs_greeks(
-                spot, strike, time_to_expiry, rate, dividend, iv, "C"
-            )["vega"]
+        vega = self._option_vega(
+            spot, strike, time_to_expiry, rate, dividend, iv
         )
         iv_half_spread = half_price / vega if np.isfinite(vega) and vega > 1e-8 else 0.005
         iv_bid = max(1e-4, iv - iv_half_spread)
@@ -243,6 +241,119 @@ class MinuteBarEngine:
         )
         return quote, bar, exact
 
+    def _model_mark_quote(
+        self,
+        position: MinutePosition,
+        timestamp: pd.Timestamp,
+        spot: float,
+        rate: float,
+        dividend: float,
+    ) -> Quote:
+        """Mark a position at its last observed IV when no fresh option bar exists."""
+        maturity = self._time_to_expiry(position.expiry, timestamp)
+        iv = max(float(position.last_iv), 1e-4)
+        mid = (
+            max(float(spot) - position.strike, 0.0)
+            if maturity <= 0
+            else self._option_price(
+                spot, position.strike, maturity, rate, dividend, iv
+            )
+        )
+        return Quote(
+            key=position.symbol,
+            K=position.strike,
+            expiry=position.expiry,
+            bid=mid,
+            ask=mid,
+            mid=mid,
+            iv=iv,
+            spot=spot,
+            r=rate,
+            q=dividend,
+            dte=max(0, int(math.ceil(maturity * 365.0))),
+        )
+
+    def _option_price(
+        self,
+        spot: float,
+        strike: float,
+        maturity: float,
+        rate: float,
+        dividend: float,
+        volatility: float,
+    ) -> float:
+        if self.cfg.exercise_style == "american":
+            return american_call_price(
+                spot, strike, maturity, rate, dividend, volatility
+            )
+        return float(
+            bs_price(
+                spot, strike, maturity, rate, dividend, volatility, "C"
+            )
+        )
+
+    def _option_greeks(
+        self,
+        spot: float,
+        strike: float,
+        maturity: float,
+        rate: float,
+        dividend: float,
+        volatility: float,
+    ) -> dict[str, float]:
+        greeks = (
+            american_call_greeks(
+                spot, strike, maturity, rate, dividend, volatility
+            )
+            if self.cfg.exercise_style == "american"
+            else bs_greeks(
+                spot, strike, maturity, rate, dividend, volatility, "C"
+            )
+        )
+        return {key: float(value) for key, value in greeks.items()}
+
+    def _option_vega(
+        self,
+        spot: float,
+        strike: float,
+        maturity: float,
+        rate: float,
+        dividend: float,
+        volatility: float,
+    ) -> float:
+        if self.cfg.exercise_style == "european":
+            return float(
+                bs_greeks(
+                    spot, strike, maturity, rate, dividend, volatility, "C"
+                )["vega"]
+            )
+        step = max(1e-4, volatility * 1e-3)
+        upper = self._option_price(
+            spot, strike, maturity, rate, dividend, volatility + step
+        )
+        lower_volatility = max(volatility - step, 1e-8)
+        lower = self._option_price(
+            spot, strike, maturity, rate, dividend, lower_volatility
+        )
+        return (upper - lower) / (volatility + step - lower_volatility)
+
+    def _option_implied_vol(
+        self,
+        price: float,
+        spot: float,
+        strike: float,
+        maturity: float,
+        rate: float,
+        dividend: float,
+    ) -> float:
+        if self.cfg.exercise_style == "american":
+            return american_call_implied_vol(
+                price, spot, strike, maturity, rate, dividend
+            )
+        return float(
+            implied_vol(price, spot, strike, maturity, rate, dividend, "C", iters=40)
+        )
+
     @staticmethod
     def _time_to_expiry(expiry: pd.Timestamp, timestamp: pd.Timestamp) -> float:
         expiry_at_close = expiry.tz_localize(NY_TZ) + pd.Timedelta(hours=16)
@@ -252,14 +363,13 @@ class MinuteBarEngine:
         )
 
     def _greeks(self, quote: Quote, timestamp: pd.Timestamp) -> dict[str, float]:
-        greeks = bs_greeks(
+        greeks = self._option_greeks(
             quote.spot,
             quote.K,
             self._time_to_expiry(quote.expiry, timestamp),
             quote.r,
             quote.q,
             quote.iv,
-            "C",
         )
         return {
             key: float(greeks[key])
@@ -317,10 +427,30 @@ class MinuteBarEngine:
             )
         )
 
-    def run(self):
+    def run(
+        self,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ):
         cfg = self.cfg
+        total_bars = len(self.stock)
+        progress_interval = max(1, total_bars // 100)
+        if progress_callback is not None:
+            progress_callback(0, total_bars)
         sessions = sorted({timestamp.date() for timestamp in self.stock.index})
         session_position = {day: position for position, day in enumerate(sessions)}
+
+        def expiry_session_index(expiry) -> int | None:
+            expiry_date = pd.Timestamp(expiry).date()
+            eligible = [day for day in sessions if day <= expiry_date]
+            if not eligible or expiry_date > sessions[-1]:
+                return None
+            return session_position[eligible[-1]]
+
+        symbol_expiry_sessions = {
+            contract["symbol"]: expiry_session_index(contract["expiry"])
+            for contract in self.schedule.values()
+        }
+
         cash = float(cfg.capital)
         shares = 0
         pending_hedge_target: int | None = None
@@ -404,20 +534,27 @@ class MinuteBarEngine:
                 contract = next((c for c in self.schedule.values() if c["symbol"] == order.symbol), None)
                 if contract is None:
                     raise ValueError(f"Missing contract metadata for {order.symbol}")
-                expiry_sessions = [d for d in sessions if d <= contract["expiry"].date()]
-                expiry_session = (
-                    session_position[expiry_sessions[-1]]
-                    if expiry_sessions and contract["expiry"].date() <= sessions[-1]
-                    else None
-                )
+                expiry_session = expiry_session_index(contract["expiry"])
                 rate_now, dividend_now = self._rates(session_date)
                 time_to_expiry = self._time_to_expiry(contract["expiry"], timestamp)
-                fill_iv = float(
-                    implied_vol(max(reference, fill_price), spot, contract["strike"], time_to_expiry, rate_now, dividend_now, "C")
+                fill_iv = self._option_implied_vol(
+                    max(reference, fill_price),
+                    spot,
+                    contract["strike"],
+                    time_to_expiry,
+                    rate_now,
+                    dividend_now,
                 )
                 if not np.isfinite(fill_iv):
                     fill_iv = 0.2
-                greeks = bs_greeks(spot, contract["strike"], time_to_expiry, rate_now, dividend_now, fill_iv, "C")
+                greeks = self._option_greeks(
+                    spot,
+                    contract["strike"],
+                    time_to_expiry,
+                    rate_now,
+                    dividend_now,
+                    fill_iv,
+                )
                 positions.append(
                     MinutePosition(
                         position_id=next_position_id, side=order.side, qty=order.side * remaining, initial_qty=remaining,
@@ -430,11 +567,59 @@ class MinuteBarEngine:
                 )
                 next_position_id += 1
 
-        for timestamp, stock_bar in self.stock.iterrows():
+        def settle_expiring_position(position: MinutePosition, intrinsic: float):
+            nonlocal cash, shares
+            signed_qty = position.qty
+            expiry_pnl = signed_qty * MULTIPLIER * (intrinsic - position.last_mid)
+            position.option_pnl += expiry_pnl
+            raw_components["expiry"] += expiry_pnl
+
+            if intrinsic > 0:
+                shares += signed_qty * MULTIPLIER
+                cash -= signed_qty * MULTIPLIER * position.strike
+
+            trades.append(
+                {
+                    "entry_date": position.entry_time,
+                    "exit_date": timestamp,
+                    "side": position.side,
+                    "contracts": position.initial_qty,
+                    "symbol": position.symbol,
+                    "strike": position.strike,
+                    "pnl_option": position.option_pnl,
+                    "pnl_expiry": expiry_pnl,
+                    "settlement_intrinsic": intrinsic,
+                    "costs": position.costs,
+                    "pnl_est": position.option_pnl - position.costs,
+                    "hold_days": session_idx - position.entry_session,
+                    "exit_kind": "expiry",
+                }
+            )
+            positions.remove(position)
+
+        for bar_number, (timestamp, stock_bar) in enumerate(
+            self.stock.iterrows(), start=1
+        ):
             session_date = timestamp.date()
             session_idx = session_position[session_date]
             spot = float(stock_bar["close"])
             rate, dividend = self._rates(session_date)
+            expiring_symbols = {
+                symbol
+                for symbol, expiry_idx in symbol_expiry_sessions.items()
+                if expiry_idx is not None
+                and session_idx >= expiry_idx - cfg.expiry_exit_sessions
+            }
+            if expiring_symbols:
+                book.cancel_where(lambda order: order.symbol in expiring_symbols)
+                pending_orders = [
+                    order
+                    for order in pending_orders
+                    if not (
+                        order.symbol in expiring_symbols
+                        and order.purpose == "entry"
+                    )
+                ]
             quote_cache: dict[str, Quote | None] = {}
             qmemo: dict = {}
 
@@ -443,8 +628,11 @@ class MinuteBarEngine:
                 if symbol not in qmemo:
                     qmemo[symbol] = self._quote(symbol, timestamp, spot, rate, dividend, {"expiry": expiry, "strike": strike})
                 return qmemo[symbol]
-            raw_components = dict(delta=0.0, gamma=0.0, theta=0.0, vega=0.0)
+            raw_components = dict(
+                delta=0.0, gamma=0.0, theta=0.0, vega=0.0, expiry=0.0
+            )
             minute_costs = dict(cost_spread=0.0, cost_fees=0.0, cost_hedge=0.0)
+            modeled_option_marks = 0
 
             def quote_for(position: MinutePosition):
                 if position.symbol not in quote_cache:
@@ -454,12 +642,11 @@ class MinuteBarEngine:
 
             for position in list(positions):
                 quote, _, exact = get_quote(position.symbol, position.expiry, position.strike)
-                if quote is None:
-                    quote_cache[position.symbol] = None
-                    continue
-                if not exact:
-                    quote.mid = position.last_mid
-                    quote.iv = position.last_iv
+                if quote is None or not exact:
+                    quote = self._model_mark_quote(
+                        position, timestamp, spot, rate, dividend
+                    )
+                    modeled_option_marks += 1
                 quote_cache[position.symbol] = quote
                 if np.isfinite(position.last_mid):
                     dt_days = max(
@@ -576,6 +763,16 @@ class MinuteBarEngine:
                         contract["symbol"], contract["expiry"], contract["strike"]
                     )
                     quote_cache[contract["symbol"]] = candidate_quote
+            candidate_expiry_session = (
+                expiry_session_index(contract["expiry"])
+                if contract is not None
+                else None
+            )
+            candidate_in_exit_window = (
+                candidate_expiry_session is not None
+                and session_idx
+                >= candidate_expiry_session - cfg.expiry_exit_sessions
+            )
 
             net_vega = sum(
                 position.qty
@@ -599,6 +796,7 @@ class MinuteBarEngine:
                 and timestamp != self.stock.index[-1]
                 and session_idx > halted_until
                 and not mm_mode
+                and not candidate_in_exit_window
             ):
                 row = forecast_row.copy()
                 row["iv"] = candidate_quote.iv
@@ -671,15 +869,26 @@ class MinuteBarEngine:
                 net_vega_now = sum(p.qty * MULTIPLIER * p.last_greeks["vega_pt"] for p in positions)
                 gross_now = sum(abs(p.qty) * MULTIPLIER * p.last_greeks["vega_pt"] for p in positions)
                 mq = book_quote(mm_row, inventory_fraction(net_vega_now, cfg), factor_cache[session_idx], cfg)
-                active = {p.symbol: (p.strike, p.expiry) for p in positions}
-                if contract is not None:
+                active = {
+                    p.symbol: (p.strike, p.expiry)
+                    for p in positions
+                    if p.symbol not in expiring_symbols
+                }
+                if contract is not None and not candidate_in_exit_window:
                     active.setdefault(contract["symbol"], (contract["strike"], contract["expiry"]))
                 for symbol in sorted(active):
                     strike_k, expiry_k = active[symbol]
                     t_exp = self._time_to_expiry(expiry_k, timestamp)
                     if t_exp <= 0:
                         continue
-                    g_center = bs_greeks(spot, strike_k, t_exp, rate, dividend, max(mq["center_vol"], 1e-3), "C")
+                    g_center = self._option_greeks(
+                        spot,
+                        strike_k,
+                        t_exp,
+                        rate,
+                        dividend,
+                        max(mq["center_vol"], 1e-3),
+                    )
                     vega_one = float(g_center["vega_pt"]) * MULTIPLIER
                     gamma_one = float(g_center["gamma"]) * gamma_unit
                     if vega_one <= 0:
@@ -693,7 +902,9 @@ class MinuteBarEngine:
                         want = min(want, int(max(0.0, cfg.max_gross_vega - gross_now) // vega_one))
                         if gamma_one > 0:                       # position-aware gamma room on this side
                             want = min(want, int(max(0.0, gamma_cap - side * net_gamma_now) // gamma_one))
-                        px = float(bs_price(spot, strike_k, t_exp, rate, dividend, quote_vol, "C"))
+                        px = self._option_price(
+                            spot, strike_k, t_exp, rate, dividend, quote_vol
+                        )
                         px = max(math.floor(px * 100 + 1e-9) / 100 if side > 0 else math.ceil(px * 100 - 1e-9) / 100, 0.01)
                         resting = book.orders(symbol=symbol, side=side, purpose="mm")
                         for extra in resting[1:]:
@@ -721,7 +932,8 @@ class MinuteBarEngine:
                 age_sessions = session_idx - position.entry_session
                 near_expiry = (
                     position.expiry_session is not None
-                    and session_idx >= position.expiry_session - 1
+                    and session_idx
+                    >= position.expiry_session - cfg.expiry_exit_sessions
                 )
                 if (
                     (age_sessions >= cfg.hold or near_expiry)
@@ -738,6 +950,38 @@ class MinuteBarEngine:
                         position_id=position.position_id,
                     )
                     position.exit_pending = True
+
+            if timestamp in last_minute_of_session:
+                expired_positions = [
+                    position
+                    for position in positions
+                    if position.expiry_session is not None
+                    and session_idx >= position.expiry_session
+                ]
+                for position in expired_positions:
+                    intrinsic = max(spot - position.strike, 0.0)
+                    settle_expiring_position(position, intrinsic)
+                    pending_orders = [
+                        order
+                        for order in pending_orders
+                        if order.position_id != position.position_id
+                    ]
+                    book.cancel_where(
+                        lambda order: order.symbol == position.symbol
+                    )
+                if expired_positions:
+                    net_delta = sum(
+                        position.qty
+                        * MULTIPLIER
+                        * position.last_greeks["delta"]
+                        for position in positions
+                    )
+                    net_vega = sum(
+                        position.qty
+                        * MULTIPLIER
+                        * position.last_greeks["vega_pt"]
+                        for position in positions
+                    )
 
             if (
                 mm_mode
@@ -789,9 +1033,11 @@ class MinuteBarEngine:
                     "pnl_gamma": raw_components["gamma"],
                     "pnl_theta": raw_components["theta"],
                     "pnl_vega": raw_components["vega"],
+                    "pnl_expiry": raw_components["expiry"],
                     "cost_spread": minute_costs["cost_spread"],
                     "cost_fees": minute_costs["cost_fees"],
                     "cost_hedge": minute_costs["cost_hedge"],
+                    "modeled_option_marks": modeled_option_marks,
                     "n_positions": len(positions),
                     "shares": shares,
                     "net_delta_opt": net_delta,
@@ -802,6 +1048,12 @@ class MinuteBarEngine:
             )
             previous_equity = equity
             previous_spot = spot
+            if (
+                progress_callback is not None
+                and bar_number < total_bars
+                and bar_number % progress_interval == 0
+            ):
+                progress_callback(bar_number, total_bars)
 
         if intraday_rows:
             final_timestamp = self.stock.index[-1]
@@ -869,8 +1121,12 @@ class MinuteBarEngine:
         result_summary = summarize(daily, trade_frame, cfg.capital)
         fills_frame = pd.DataFrame(fills_log)
         result_summary.update(self._activity_summary(fills_frame, book, len(sessions)))
+        result_summary["exercise_style"] = cfg.exercise_style
+        result_summary["modeled_option_marks"] = int(
+            daily["modeled_option_marks"].sum()
+        )
         result_summary["n_drawdown_halts"] = len(kill_events)
-        return {
+        result = {
             "daily": daily,
             "trades": trade_frame,
             "signals": signal_frame,
@@ -878,6 +1134,9 @@ class MinuteBarEngine:
             "minute": minute_frame,
             "fills": fills_frame,
         }
+        if progress_callback is not None:
+            progress_callback(total_bars, total_bars)
+        return result
 
     @staticmethod
     def _activity_summary(fills: pd.DataFrame, book: SimBook, n_sessions: int) -> dict:
@@ -909,6 +1168,7 @@ class MinuteBarEngine:
             pnl_gamma = float(group["pnl_gamma"].sum())
             pnl_theta = float(group["pnl_theta"].sum())
             pnl_vega = float(group["pnl_vega"].sum())
+            pnl_expiry = float(group["pnl_expiry"].sum())
             pnl_resid = (
                 day_pnl
                 + cost_spread
@@ -918,6 +1178,7 @@ class MinuteBarEngine:
                 - pnl_gamma
                 - pnl_theta
                 - pnl_vega
+                - pnl_expiry
             )
             rows.append(
                 {
@@ -929,6 +1190,7 @@ class MinuteBarEngine:
                     "pnl_gamma": pnl_gamma,
                     "pnl_theta": pnl_theta,
                     "pnl_vega": pnl_vega,
+                    "pnl_expiry": pnl_expiry,
                     "pnl_resid": pnl_resid,
                     "cost_spread": cost_spread,
                     "cost_fees": cost_fees,
@@ -938,6 +1200,9 @@ class MinuteBarEngine:
                     "net_delta_opt": float(last["net_delta_opt"]),
                     "net_vega": float(last["net_vega"]),
                     "minute_bars": int(len(group)),
+                    "modeled_option_marks": int(
+                        group["modeled_option_marks"].sum()
+                    ),
                 }
             )
             previous_equity = float(last["equity"])

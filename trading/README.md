@@ -25,7 +25,7 @@ simulation, described in their own section.
 * **Calibration**: raw intervals were too wide (80% covered ~91%). `interval_scale='auto'` rescales predictive width using ONLY outcomes known
   at the time (rows j <= i-h). `--set interval_scale=1.0` uses the raw model.
 * Costs: option spread (cross bid/ask), $0.65/contract, hedge shares `hedge_cost_bps`. Equity is marked at mid, so costs show up when incurred.
-* Per-day P&L attribution in `daily.csv`: `pnl_delta` (option delta + hedge), `pnl_gamma`, `pnl_theta`, `pnl_vega`, `pnl_resid`, costs. Tested to reconcile to equity change.
+* Per-day P&L attribution in `daily.csv`: `pnl_delta` (option delta + hedge), `pnl_gamma`, `pnl_theta`, `pnl_vega`, `pnl_expiry`, `pnl_resid`, costs. Tested to reconcile to equity change.
   `trades.pnl_est` is an ideal-delta-hedged option estimate and does not allocate actual hedge P&L/costs per trade; use portfolio equity for realized strategy performance.
 
 * **`mm_passive`** (recommended structure; see docs/STRATEGY_REPORT.md): quotes at the market, widened by relative forecast uncertainty,
@@ -58,6 +58,9 @@ python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare
 python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare-widths 0.1 0.25 0.5 1.0
 python run_intraday.py --download-only --start 2025-01-01 --end 2025-06-30
 python run_intraday.py --strategy market_maker --set mm_uncertainty_multiplier=1.5
+python run_intraday.py --strategy market_maker --compare-exercise-styles
+python run_intraday.py --strategy market_maker --exercise-style european
+python run_intraday.py --compare-widths 0.1 0.25 0.5 1.0 --compare-exercise-styles
 python -m pytest tests/test_alpaca_history.py tests/test_intraday_engine.py -q
 ```
 
@@ -90,6 +93,13 @@ saved under `outputs/intraday_runs/`.
   `--compare-widths` runs `prob`, `point`, `always_short`, and `always_long`
   once each, plus both market makers at every requested multiplier. History is
   loaded/downloaded once per command and reused across those simulations.
+* SPY options are American-style. Intraday CLI runs default to American pricing
+  with a Cox-Ross-Rubinstein tree; `--exercise-style european` selects
+  Black-Scholes instead. `--compare-exercise-styles` runs each planned scenario
+  under both styles on the same bars and assumptions, with each style's own
+  implied volatility, Greeks, and model-generated quote/mark prices. This can
+  be combined with `--compare` or `--compare-widths`. The configured style is
+  written to each run's summary and comparison table.
 
 Quotes rest in a simulated order book across minute bars. The event order is
 deliberate: already-resting quotes are checked against each new bar before the
@@ -109,6 +119,23 @@ estimated data bid/ask. A quote cannot fill from the same bar that created it.
   existing inventory before opening new exposure.
 * `fills.csv` records fill time, source, age, price, reference, limit, and size;
   the summary reports fills and book activity.
+* Options are no longer opened or quoted within `expiry_exit_sessions` (default
+  2 trading sessions) of expiration. This stops extending inventory; it does
+  not lock positions in place. Existing positions get exit orders, which retry
+  if option bars are temporarily unavailable. If option bars are missing,
+  positions are marked using the selected pricing model at their last observed
+  IV; these are valuation marks only, never fill prices.
+  `modeled_option_marks` in `daily.csv` and `summary.json` counts reliance on
+  these marks. Any position still open at expiration is
+  settled at intrinsic value using the equivalent physical call assignment
+  (shares at strike), and the mark-to-settlement adjustment is reported as
+  `pnl_expiry`. These modeled marks do not replace missing historical quotes.
+
+The American tree uses the continuous dividend yield available in
+`market_daily.csv`; that input is a trailing estimate, not a dated cash-dividend
+schedule. The American run therefore values early-exercise rights but does not
+reconstruct exact ex-dividend exercise/assignment events. Any position still
+open at expiry is settled physically at intrinsic value.
 
 Every run saves `daily.csv`, `trades.csv`, `signals.csv`, `fills.csv`, and
 `summary.json` under its strategy output directory. Compare commands also save
@@ -118,6 +145,8 @@ configured starting capital, total return, geometric annualized return, and
 annualized Sharpe ratio. Sharpe is computed from daily equity returns with a
 zero risk-free rate and the conventional `sqrt(252)` annualization factor;
 annualized return is CAGR using 252 trading sessions per year.
+While simulations run, the terminal shows the current scenario, processed
+minute bars, elapsed time, and estimated remaining time for the full comparison.
 
 The configured starting capital is the simulation's initial equity, not a
 broker margin estimate. Buying power and margin are not modeled, so actual
@@ -129,9 +158,8 @@ trading performance. Alpaca option minute bars are trade OHLC, not historical
 bid/ask quotes, so the engine estimates the current bid/ask using
 `--option-half-spread-bps`. It cannot model queue position, hidden liquidity,
 market impact, or adverse selection beyond the observed bar. Delta hedging and
-costs are simulated; Greeks use European Black-Scholes, and buying power/margin
-are not modeled. In particular, short-call results are not a capital-feasibility
-estimate.
+costs are simulated, and buying power/margin are not modeled. In particular,
+short-call results are not a capital-feasibility estimate.
 
 ## Two modes (do not mix them up)
 * `synthetic`: BS prices at the day's 30d SPY IV +/- `syn_half_spread_vol_pts`, 45-DTE ATM call, 2019-2026. A MODEL; never call it historical option P&L.
