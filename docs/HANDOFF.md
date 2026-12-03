@@ -30,7 +30,7 @@ Options pricing is implemented in `options/black_scholes.py`; `options/chain.py`
    *synthetic* (BS at SPY IV +/- half-spread) over 2017-2026, and *real* (the 8 contracts). Select a valid call
    nearest the forward without requiring a put; hedge with `-call_delta * multiplier` shares and rebalance daily.
    Use non-overlapping trades held `h` days; report P&L attribution (delta/gamma/theta/vega/residual) and costs.
-3. `ibkr_paper.py` (ib_async): paper-only guards (port 7497/4002, account prefix DU), human approval, logging, CSV fallback.
+3. Use historical option quote/trade data to refine passive-fill and adverse-selection assumptions.
 
 ## Known limitations / honest findings so far
 * Implied vol is a very strong baseline. At the tenor-matched horizon (21d) the Bayes model ties it on log-scale error and
@@ -38,3 +38,10 @@ Options pricing is implemented in `options/black_scholes.py`; `options/chain.py`
 * Decay (`half_life`) and short rolling windows hurt out-of-sample; expanding windows were best on both periods.
 * Sweep winner on `sel_*` did not hold up on `hold_*`; treat single-context "wins" skeptically.
 * Forecasts begin ~late 2018 (SPY IV starts Dec 2016 + 252d drawdown + `min_train=500`).
+
+
+## Update 2026-12-02 (market-maker stage)
+* `trading/mm.py` + `strategy=mm_passive`: passive, delta-neutral vol quoting. Diagnosis and results: `docs/STRATEGY_REPORT.md`.
+* Finding: forecast adds no edge over IV (probabilities flat vs outcomes, corr +0.02). `mm_model_weight` must stay 0.
+* `mm_passive` P&L is assumed spread capture; the historical simulator does not model queue position or adverse selection.
+* Engine fixes: kill-switch reset, hard stop, FIFO netting for mm_passive.

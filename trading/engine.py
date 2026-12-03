@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from options.black_scholes import bs_price
+from trading.mm import mm_quote, passive_fill
 from trading.broker import Broker, SimBroker
 from trading.config import TradingConfig
 from trading.performance import summarize
@@ -55,6 +56,70 @@ class Engine:
     def __init__(self, cfg: TradingConfig, bp: pd.DataFrame, mkt: pd.DataFrame, quotes, broker: Broker | None = None):
         self.cfg, self.bp, self.mkt, self.q = cfg, bp, mkt, quotes
         self.broker = broker or SimBroker()
+
+    def _mm_passive(self, t, di, row, bp, pos, q, book, rec, sigs, cash, net_vega, c, trades):
+        """Quote both sides AT the market; fills reduce opposite inventory first (FIFO), the rest opens new risk."""
+        cfg, br = self.cfg, self.broker
+        quote = mm_quote(row, bp, pos, q, inventory_fraction(net_vega, cfg), c, cfg)
+        if quote is None:
+            return cash
+        v1 = q.greeks()["vega_pt"] * MULT
+        if v1 <= 0:
+            return cash
+        n_fill = max(1, int(cfg.mm_clip_frac * cfg.max_net_vega // v1))
+        log = dict(date=t, strategy="mm_passive", net_vega=net_vega, **{k: quote[k] for k in (
+            "center_vol", "bid_vol", "ask_vol", "mkt_bid_iv", "mkt_ask_iv", "mult", "u", "inv")})
+        for side in (1, -1):
+            hit, vol, taker = passive_fill(quote, side, t, cfg)
+            log[f"fill_{'buy' if side > 0 else 'sell'}"] = bool(hit)
+            if not hit:
+                continue
+            left = n_fill
+            for p in list(book):                       # 1) net against opposite inventory (FIFO)
+                if left <= 0:
+                    break
+                if p.qty * side >= 0:
+                    continue
+                qp = self.q.get(t, p.key)
+                if qp is None:
+                    continue
+                m = min(left, abs(p.qty))
+                off = vol - quote["mkt_mid_iv"]
+                fill = float(bs_price(qp.spot, qp.K, max(qp.dte, 0) / 365.0, qp.r, qp.q, max(self._mid_iv(qp) + off, 1e-3), "C"))
+                fee = m * cfg.fee_per_contract
+                cash -= side * m * MULT * fill + fee
+                cost = side * m * MULT * (fill - qp.mid)
+                rec["cost_spread"] += cost; rec["cost_fees"] += fee
+                frac = m / abs(p.qty)
+                alloc_pnl, alloc_cost = p.pnl_hedged * frac, p.costs * frac
+                trades.append(dict(entry_date=p.entry_date, exit_date=t, side=p.side, contracts=m, strike=p.K,
+                                   iv_ref_entry=p.entry_iv_ref, p_entry=float("nan"), pnl_hedged=alloc_pnl,
+                                   costs=alloc_cost + cost + fee, pnl_est=alloc_pnl - alloc_cost - cost - fee,
+                                   hold_days=di - p.entry_idx, exit_kind="netted"))
+                p.pnl_hedged -= alloc_pnl; p.costs -= alloc_cost
+                p.qty += side * m
+                left -= m
+                if p.qty == 0:
+                    book.remove(p)
+            if left > 0:                                # 2) open new inventory within caps
+                nv = sum(p.qty * MULT * p.prev_g["vega_pt"] for p in book)
+                gross = sum(abs(p.qty) * MULT * p.prev_g["vega_pt"] for p in book)
+                n = contracts_to_trade(side, 1.0, v1, nv, cfg)
+                n = min(left, n, int(max(0.0, cfg.max_gross_vega - gross) // v1))
+                if n > 0:
+                    fill = float(bs_price(q.spot, q.K, max(q.dte, 0) / 365.0, q.r, q.q, max(vol, 1e-3), "C"))
+                    fee = n * cfg.fee_per_contract
+                    cash -= side * n * MULT * fill + fee
+                    cost = side * n * MULT * (fill - q.mid)
+                    rec["cost_spread"] += cost; rec["cost_fees"] += fee
+                    book.append(Position(side, side * n, q.key, q.K, t, di, di + cfg.hold, float(row["iv"]), float("nan"),
+                                         q.mid, q.iv, q.greeks(), 0.0, cost + fee))
+        sigs.append(log)
+        return cash
+
+    @staticmethod
+    def _mid_iv(q) -> float:
+        return 0.5 * (q.iv_bid + q.iv_ask) if np.isfinite(q.iv_bid) and np.isfinite(q.iv_ask) else q.iv
 
     def run(self) -> Result:
         cfg, bp, mkt, br = self.cfg, self.bp, self.mkt, self.broker
@@ -124,11 +189,16 @@ class Engine:
 
             opt_val = sum(p.qty * MULT * p.prev_mid for p in book)
             eq_pre = cash + opt_val + shares * S
+            if di == halted_until + 1:
+                peak = eq_pre          # re-baseline BEFORE the check, once the halt ends; otherwise the kill re-fires forever
             peak = max(peak, eq_pre)
-            kill = (peak - eq_pre) / cfg.capital > cfg.dd_kill
+            kill = di > halted_until and (peak - eq_pre) / cfg.capital > cfg.dd_kill   # not while already halted (would extend the halt forever)
 
             if kill:
                 halted_until = di + cfg.halt_days
+            if eq_pre < cfg.capital * (1 - cfg.max_total_loss):
+                halted_until = 10 ** 9  # hard stop: permanent halt after losing max_total_loss of starting capital
+                kill = True
 
             # 2) exits
             keep = []
@@ -164,7 +234,7 @@ class Engine:
             net_vega = sum(p.qty * MULT * p.prev_g["vega_pt"] for p in book)
 
             entry_window_open = (
-                cfg.strategy == "market_maker"
+                cfg.strategy in ("market_maker", "mm_passive")
                 or di - last_entry >= cfg.min_days_between_entries
             )
             if di > halted_until and entry_window_open and np.isfinite(iv_ref) and not last_day:
@@ -255,6 +325,9 @@ class Engine:
                                 ))
                                 net_vega += side * n * vega_per_contract
                                 last_entry = di
+                    elif cfg.strategy == "mm_passive":
+                        cash = self._mm_passive(t, di, row, bp, pos_of[t], q, book, rec, sigs, cash, net_vega, c, trades)
+                        net_vega = sum(p.qty * MULT * p.prev_g["vega_pt"] for p in book)
                     else:
                         sig = make_signal(
                             t, row, iv_ref, hs, inventory_fraction(net_vega, cfg), c, cfg

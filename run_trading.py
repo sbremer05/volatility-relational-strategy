@@ -68,7 +68,7 @@ def main():
     chain = load_chain() if cfg.mode == "real" else None
     rows = []
 
-    for s in (["prob", "point", "market_maker", "always_short", "always_long"] if a.compare else [cfg.strategy]):
+    for s in (["prob", "point", "market_maker", "mm_passive", "always_short", "always_long"] if a.compare else [cfg.strategy]):
         res = build_engine(cfg.with_(strategy=s, name=f"{cfg.mode}_{s}"), bp, mkt, chain).run()
         save(res, f"{cfg.mode}_{s}")
         rows.append({"strategy": s, **{k: res.summary.get(k) for k in ("total_pnl", "sharpe", "max_drawdown", "n_trades", "n_long", "n_short", "win_rate", "costs_total", "pnl_gamma", "pnl_theta", "pnl_vega", "pnl_resid")}})

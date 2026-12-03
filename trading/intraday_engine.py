@@ -710,8 +710,10 @@ class MinuteBarEngine:
                                 last_entry_session = session_idx
                     elif cfg.strategy == "mm_passive":
                         quote = mm_quote(
-                            timestamp,
                             row,
+                            self.forecasts,
+                            forecast_pos,
+                            candidate_quote,
                             inventory_fraction(net_vega, cfg),
                             factor,
                             cfg,

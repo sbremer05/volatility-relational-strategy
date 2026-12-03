@@ -40,8 +40,21 @@ class TradingConfig:
     max_spread_vol_pts: float = 3.0    # skip if the call's quoted IV spread (ask-bid) is wider
     dd_kill: float = 0.15
     halt_days: int = 21
-    mm_fill_prob: float = 0.10         # assumed fill chance when a passive limit is touched
-    mm_clip_frac: float = 0.10         # passive quote size as a fraction of the vega budget
+    max_total_loss: float = 0.5        # permanent halt after losing this fraction of starting capital
+
+    # passive market maker ('mm_passive'): quote AT the market, widen with relative forecast uncertainty
+    mm_model_weight: float = 0.0       # center = market mid + w*(model fair vol - 30d IV). 0 = no directional view (evidence: gap not predictive)
+    mm_width_gamma: float = 0.5        # width multiplier = (scale_t / trailing median scale)^gamma
+    mm_width_min_mult: float = 0.8     # <1 = step inside the market when the model is unusually certain
+    mm_width_max_mult: float = 4.0
+    mm_ask_mult: float = 1.25          # SAFETY SKEW: ask (short vol) side is wider than the bid side
+    mm_inventory_skew: float = 2.0     # center shifts by this many half-widths at full inventory (pushes back to flat)
+    mm_fill_prob: float = 0.35         # per side per day chance a quote AT the touch is hit (flow assumption, NOT estimated)
+    mm_clip_frac: float = 0.10         # one fill = this fraction of max_net_vega
+    mm_pull_u: float = 1e9             # PULL quotes entirely when relative uncertainty exceeds this (no new fills)
+    mm_adverse_vol_pts: float = 0.0    # stress: every passive fill is worse by this many vol pts
+    mm_ref_obs: int = 100              # min history for the trailing-median uncertainty reference
+    mm_seed: int = 7
 
     # hedging & costs
     hedge_min_shares: int = 5
