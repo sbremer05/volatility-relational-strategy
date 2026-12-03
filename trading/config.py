@@ -11,7 +11,7 @@ from typing import Optional, Union
 class TradingConfig:
     name: str = "run"
     mode: str = "synthetic"            # 'synthetic' (BS quotes at SPY 30d IV, 2018+) | 'real' (Bloomberg contracts, 2024-09+)
-    strategy: str = "prob"             # 'prob' | 'point' | 'market_maker' | 'always_long' | 'always_short'
+    strategy: str = "prob"             # 'prob' | 'point' | 'market_maker' | 'mm_passive' | 'always_long' | 'always_short'
     horizon: int = 21                  # must match the forecast file
     hold_days: Optional[int] = None    # trading days to hold; None = horizon
     start: Optional[str] = None
@@ -40,6 +40,8 @@ class TradingConfig:
     max_spread_vol_pts: float = 3.0    # skip if the call's quoted IV spread (ask-bid) is wider
     dd_kill: float = 0.15
     halt_days: int = 21
+    mm_fill_prob: float = 0.10         # assumed fill chance when a passive limit is touched
+    mm_clip_frac: float = 0.10         # passive quote size as a fraction of the vega budget
 
     # hedging & costs
     hedge_min_shares: int = 5

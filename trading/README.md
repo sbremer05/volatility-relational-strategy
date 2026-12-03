@@ -35,6 +35,41 @@ python -m pytest tests/test_trading_engine.py -q
 ```
 Outputs: `outputs/trading_runs/<mode>_<strategy>/{daily,trades,signals}.csv, summary.json`.
 
+## Alpaca minute-bar backtest
+
+The separate `run_intraday.py` workflow uses historical Alpaca SPY and standard-call
+minute bars; it does not place live or paper orders. It selects a roughly 45-DTE ATM
+call using that session's first regular-hours SPY bar, uses the previous session's
+forecast for signals, and schedules fills no earlier than a later minute. Delta
+hedges are also scheduled for a later minute.
+
+```bash
+python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare
+python run_intraday.py --download-only --start 2025-01-01 --end 2025-06-30
+python run_intraday.py --strategy market_maker --set uncertainty_multiplier=1.5
+python -m pytest tests/test_alpaca_history.py tests/test_intraday_engine.py -q
+```
+
+By default it downloads six months through today, uses the IEX stock feed and
+Alpaca's indicative options feed, and caches CSVs under the ignored
+`data/alpaca_intraday/` directory. Add `APCA_API_KEY_ID` and
+`APCA_API_SECRET_KEY` to the ignored `.env` file before the first download.
+Use `--refresh-data` to replace the cache. Results are saved under
+`outputs/intraday_runs/`.
+
+This is an estimated simulation, not quote-accurate execution or proof of trading
+performance. Alpaca option minute bars are trade OHLC, not historical bid/ask quotes;
+the simulator estimates option spread from `--option-half-spread-bps` (with a
+one-cent minimum), charges fees and hedge slippage, and requires a later bar for a
+fill. Limit fills use a bar high/low crossing as a proxy and do not model queue
+position or market impact. `mm_passive` additionally assumes a 10% fill chance when
+a bar touches its limit (`mm_fill_prob`); adjust it with `--set`. Minute-level SPY
+share hedging is modeled, but the option Greeks use European Black-Scholes, not a
+full American-option or volatility-surface model. Compare sensitivity across spread
+and passive-fill assumptions before interpreting results. Buying-power and broker
+margin rules are not modeled, so especially the naked short-call results are not a
+capital-feasibility estimate.
+
 ## Two modes (do not mix them up)
 * `synthetic`: BS prices at the day's 30d SPY IV +/- `syn_half_spread_vol_pts`, 45-DTE ATM call, 2019-2026. A MODEL; never call it historical option P&L.
   Flat term structure and no skew mean it cannot capture IV moves on the specific option; vega P&L here is just the 30d IV changing.
