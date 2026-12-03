@@ -56,6 +56,17 @@ class TradingConfig:
     mm_ref_obs: int = 100              # min history for the trailing-median uncertainty reference
     mm_seed: int = 7
 
+    # Intraday simulated-book market making ('market_maker' and 'mm_passive')
+    mm_uncertainty_multiplier: float = 0.25
+    mm_max_half_width_vol_pts: Optional[float] = None
+    mm_book_inventory_skew: float = 0.5
+    mm_requote_price_tol: float = 0.02
+    mm_requote_size_tol: float = 0.25
+    mm_touch_fill_prob: float = 0.5
+    mm_participation: float = 0.5
+    mm_max_gamma_frac: float = 0.01
+    mm_immediate_fill: bool = True
+
     # hedging & costs
     hedge_min_shares: int = 5
     hedge_cost_bps: float = 0.5

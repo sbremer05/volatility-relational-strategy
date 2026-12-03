@@ -11,11 +11,12 @@ import pandas as pd
 
 from options.black_scholes import bs_greeks, bs_price, implied_vol
 from trading.config import TradingConfig
-from trading.mm import mm_quote
+from trading.mm import book_quote
 from trading.performance import summarize
 from trading.risk import contracts_to_trade, inventory_fraction
 from trading.signal import calibration_factor, make_signal, make_volatility_market
 from trading.quotes import Quote
+from trading.sim_book import SimBook
 
 MULTIPLIER = 100
 NY_TZ = "America/New_York"
@@ -329,11 +330,105 @@ class MinuteBarEngine:
         last_entry_session = -10**9
         peak_equity = cash
         halted_until = -1
+        halt_active = False
+        kill_events: list = []
         previous_spot = None
         previous_equity = cash
         intraday_rows = []
         signals = []
         trades = []
+        fills_log: list[dict] = []
+        book = SimBook(cfg.mm_touch_fill_prob, cfg.mm_participation)
+        mm_mode = cfg.strategy in ("market_maker", "mm_passive")
+        factor_cache: dict[int, float] = {}
+        last_minute_of_session = set(self.stock.groupby(self.stock.index.date).tail(1).index)
+        last_stock_ts = self.stock.index[-1]
+        # minute_costs / timestamp / session_* are rebound every iteration; settle() reads the current values.
+        minute_costs = dict(cost_spread=0.0, cost_fees=0.0, cost_hedge=0.0)
+        timestamp = session_date = session_idx = spot = None
+
+        def settle(order, qty, fill_price, reference, source):
+            """Book one fill (cash, costs, positions). Used for market orders, resting-quote fills and marketable-at-post fills.
+            MM fills NET against opposite inventory in the same contract (FIFO) before opening anything new."""
+            nonlocal cash, next_position_id
+            if order.purpose == "exit":
+                held = next((p for p in positions if p.position_id == order.position_id), None)
+                if held is None:                      # already netted away by market-making fills: nothing to close
+                    return
+                qty = min(qty, abs(held.qty))
+            fee = qty * cfg.fee_per_contract
+            spread_cost = order.side * qty * MULTIPLIER * (fill_price - reference)
+            cash -= order.side * qty * MULTIPLIER * fill_price + fee
+            minute_costs["cost_spread"] += spread_cost
+            minute_costs["cost_fees"] += fee
+            created = getattr(order, "created_at", timestamp)
+            fills_log.append(
+                {
+                    "timestamp": timestamp, "session": pd.Timestamp(session_date), "symbol": order.symbol,
+                    "side": order.side, "qty": qty, "price": fill_price, "reference": reference,
+                    "spread_cost": spread_cost, "fee": fee, "purpose": order.purpose, "source": source,
+                    "limit": getattr(order, "limit", getattr(order, "limit_price", float("nan"))),
+                    "age_minutes": (timestamp - created).total_seconds() / 60.0,
+                }
+            )
+            remaining = qty
+            unit_cost = (spread_cost + fee) / qty
+            if order.purpose in ("mm", "exit") and order.purpose != "entry":
+                if order.purpose == "exit":
+                    targets = [p for p in positions if p.position_id == order.position_id]
+                else:
+                    targets = sorted(
+                        (p for p in positions if p.symbol == order.symbol and p.qty * order.side < 0),
+                        key=lambda p: p.entry_time,
+                    )
+                for position in targets:
+                    if remaining <= 0:
+                        break
+                    take = min(remaining, abs(position.qty))
+                    position.qty += order.side * take
+                    position.costs += unit_cost * take
+                    remaining -= take
+                    if position.qty == 0:
+                        trades.append(
+                            {
+                                "entry_date": position.entry_time, "exit_date": timestamp, "side": position.side,
+                                "contracts": position.initial_qty, "symbol": position.symbol, "strike": position.strike,
+                                "pnl_option": position.option_pnl, "costs": position.costs,
+                                "pnl_est": position.option_pnl - position.costs,
+                                "hold_days": session_idx - position.entry_session,
+                                "exit_kind": "netted" if order.purpose == "mm" else "exit",
+                            }
+                        )
+                        positions.remove(position)
+            if remaining > 0 and order.purpose in ("entry", "mm"):
+                contract = next((c for c in self.schedule.values() if c["symbol"] == order.symbol), None)
+                if contract is None:
+                    raise ValueError(f"Missing contract metadata for {order.symbol}")
+                expiry_sessions = [d for d in sessions if d <= contract["expiry"].date()]
+                expiry_session = (
+                    session_position[expiry_sessions[-1]]
+                    if expiry_sessions and contract["expiry"].date() <= sessions[-1]
+                    else None
+                )
+                rate_now, dividend_now = self._rates(session_date)
+                time_to_expiry = self._time_to_expiry(contract["expiry"], timestamp)
+                fill_iv = float(
+                    implied_vol(max(reference, fill_price), spot, contract["strike"], time_to_expiry, rate_now, dividend_now, "C")
+                )
+                if not np.isfinite(fill_iv):
+                    fill_iv = 0.2
+                greeks = bs_greeks(spot, contract["strike"], time_to_expiry, rate_now, dividend_now, fill_iv, "C")
+                positions.append(
+                    MinutePosition(
+                        position_id=next_position_id, side=order.side, qty=order.side * remaining, initial_qty=remaining,
+                        symbol=order.symbol, strike=contract["strike"], expiry=contract["expiry"],
+                        expiry_session=expiry_session, entry_time=timestamp, entry_session=session_idx,
+                        entry_price=fill_price, p_entry=float("nan"), last_mid=reference, last_iv=fill_iv,
+                        last_greeks={k: float(greeks[k]) for k in ("delta", "gamma", "vega_pt", "theta_day")} | {"_spot": spot},
+                        last_mark_time=timestamp, costs=unit_cost * remaining,
+                    )
+                )
+                next_position_id += 1
 
         for timestamp, stock_bar in self.stock.iterrows():
             session_date = timestamp.date()
@@ -341,31 +436,24 @@ class MinuteBarEngine:
             spot = float(stock_bar["close"])
             rate, dividend = self._rates(session_date)
             quote_cache: dict[str, Quote | None] = {}
+            qmemo: dict = {}
+
+            def get_quote(symbol, expiry, strike):
+                """At most one implied-vol solve per contract per minute."""
+                if symbol not in qmemo:
+                    qmemo[symbol] = self._quote(symbol, timestamp, spot, rate, dividend, {"expiry": expiry, "strike": strike})
+                return qmemo[symbol]
             raw_components = dict(delta=0.0, gamma=0.0, theta=0.0, vega=0.0)
             minute_costs = dict(cost_spread=0.0, cost_fees=0.0, cost_hedge=0.0)
 
             def quote_for(position: MinutePosition):
                 if position.symbol not in quote_cache:
-                    q, _, _ = self._quote(
-                        position.symbol,
-                        timestamp,
-                        spot,
-                        rate,
-                        dividend,
-                        {"expiry": position.expiry, "strike": position.strike},
-                    )
+                    q, _, _ = get_quote(position.symbol, position.expiry, position.strike)
                     quote_cache[position.symbol] = q
                 return quote_cache[position.symbol]
 
             for position in list(positions):
-                quote, _, exact = self._quote(
-                    position.symbol,
-                    timestamp,
-                    spot,
-                    rate,
-                    dividend,
-                    {"expiry": position.expiry, "strike": position.strike},
-                )
+                quote, _, exact = get_quote(position.symbol, position.expiry, position.strike)
                 if quote is None:
                     quote_cache[position.symbol] = None
                     continue
@@ -447,118 +535,18 @@ class MinuteBarEngine:
                         continue
                     fill_price = order.limit_price
 
-                fee = order.qty * cfg.fee_per_contract
-                spread_cost = order.side * order.qty * MULTIPLIER * (fill_price - reference)
-                cash -= order.side * order.qty * MULTIPLIER * fill_price + fee
-                minute_costs["cost_spread"] += spread_cost
-                minute_costs["cost_fees"] += fee
-
-                if order.purpose == "entry":
-                    contract = next(
-                        (
-                            item
-                            for item in self.schedule.values()
-                            if item["symbol"] == order.symbol
-                        ),
-                        None,
-                    )
-                    if contract is None:
-                        raise ValueError(f"Missing contract metadata for {order.symbol}")
-                    expiry_sessions = [
-                        day
-                        for day in sessions
-                        if day <= contract["expiry"].date()
-                    ]
-                    expiry_session = (
-                        session_position[expiry_sessions[-1]]
-                        if expiry_sessions
-                        and contract["expiry"].date() <= sessions[-1]
-                        else None
-                    )
-                    rate_now, dividend_now = self._rates(session_date)
-                    time_to_expiry = self._time_to_expiry(
-                        contract["expiry"], timestamp
-                    )
-                    fill_iv = float(
-                        implied_vol(
-                            max(reference, fill_price),
-                            spot,
-                            contract["strike"],
-                            time_to_expiry,
-                            rate_now,
-                            dividend_now,
-                            "C",
-                        )
-                    )
-                    if not np.isfinite(fill_iv):
-                        fill_iv = 0.2
-                    greeks = bs_greeks(
-                        spot,
-                        contract["strike"],
-                        time_to_expiry,
-                        rate_now,
-                        dividend_now,
-                        fill_iv,
-                        "C",
-                    )
-                    positions.append(
-                        MinutePosition(
-                            position_id=next_position_id,
-                            side=order.side,
-                            qty=order.side * order.qty,
-                            initial_qty=order.qty,
-                            symbol=order.symbol,
-                            strike=contract["strike"],
-                            expiry=contract["expiry"],
-                            expiry_session=expiry_session,
-                            entry_time=timestamp,
-                            entry_session=session_idx,
-                            entry_price=fill_price,
-                            p_entry=float("nan"),
-                            last_mid=reference,
-                            last_iv=fill_iv,
-                            last_greeks={
-                                key: float(greeks[key])
-                                for key in ("delta", "gamma", "vega_pt", "theta_day")
-                            }
-                            | {"_spot": spot},
-                            last_mark_time=timestamp,
-                            costs=spread_cost + fee,
-                        )
-                    )
-                    next_position_id += 1
-                else:
-                    position = next(
-                        (
-                            item
-                            for item in positions
-                            if item.position_id == order.position_id
-                        ),
-                        None,
-                    )
-                    if position is None:
-                        continue
-                    quantity = min(order.qty, abs(position.qty))
-                    position.qty += order.side * quantity
-                    position.costs += spread_cost + fee
-                    if position.qty == 0:
-                        trades.append(
-                            {
-                                "entry_date": position.entry_time,
-                                "exit_date": timestamp,
-                                "side": position.side,
-                                "contracts": position.initial_qty,
-                                "symbol": position.symbol,
-                                "strike": position.strike,
-                                "pnl_option": position.option_pnl,
-                                "costs": position.costs,
-                                "pnl_est": position.option_pnl - position.costs,
-                                "hold_days": session_idx - position.entry_session,
-                            }
-                        )
-                        positions.remove(position)
+                settle(order, order.qty, fill_price, reference, "market" if order.limit_price is None else "pending_limit")
 
             pending_orders = remaining_orders
+
+            # ---- resting quotes: fills from bars that printed THIS minute (only orders created before it are eligible)
+            if len(book):
+                for book_symbol in sorted(book.symbols()):
+                    bar_now = self._bar_at(book_symbol, timestamp)
+                    if bar_now is None:
+                        continue
+                    for bf in book.on_bar(book_symbol, timestamp, bar_now):
+                        settle(bf, bf.qty, bf.price, bf.reference, bf.source)
 
             if pending_hedge_target is not None:
                 trade_shares = pending_hedge_target - shares
@@ -584,8 +572,8 @@ class MinuteBarEngine:
                     candidate_bar = self._bar_at(contract["symbol"], timestamp)
                     candidate_exact = candidate_bar is not None
                 else:
-                    candidate_quote, candidate_bar, candidate_exact = self._quote(
-                        contract["symbol"], timestamp, spot, rate, dividend, contract
+                    candidate_quote, candidate_bar, candidate_exact = get_quote(
+                        contract["symbol"], contract["expiry"], contract["strike"]
                     )
                     quote_cache[contract["symbol"]] = candidate_quote
 
@@ -610,6 +598,7 @@ class MinuteBarEngine:
                 and float(candidate_bar.get("volume", 0.0)) > 0
                 and timestamp != self.stock.index[-1]
                 and session_idx > halted_until
+                and not mm_mode
             ):
                 row = forecast_row.copy()
                 row["iv"] = candidate_quote.iv
@@ -630,192 +619,103 @@ class MinuteBarEngine:
                     >= cfg.min_days_between_entries
                 )
                 if entry_window_open:
-                    if cfg.strategy == "market_maker":
-                        market = make_volatility_market(
-                            timestamp,
-                            row,
-                            inventory_fraction(net_vega, cfg),
-                            factor,
+                    signal = make_signal(
+                        timestamp,
+                        row,
+                        candidate_quote.iv,
+                        half_spread_vol,
+                        inventory_fraction(net_vega, cfg),
+                        factor,
+                        cfg,
+                    )
+                    signals.append(signal.__dict__)
+                    if signal.side:
+                        quantity = contracts_to_trade(
+                            signal.side,
+                            signal.size_scale,
+                            self._greeks(candidate_quote, timestamp)["vega_pt"]
+                            * MULTIPLIER,
+                            net_vega,
                             cfg,
                         )
-                        valid_market = (
-                            np.isfinite(candidate_quote.iv_spread_pts)
-                            and 0 <= candidate_quote.iv_spread_pts
+                        spread_ok = (
+                            2 * half_spread_vol * 100
                             <= cfg.max_spread_vol_pts
                         )
-                        if valid_market:
-                            signals.append(
-                                {
-                                    "timestamp": timestamp,
-                                    "strategy": cfg.strategy,
-                                    "event": "quote",
-                                    "symbol": contract["symbol"],
-                                    "center_vol": market.center_vol,
-                                    "bid_vol": market.bid_vol,
-                                    "ask_vol": market.ask_vol,
-                                    "market_iv_bid": candidate_quote.iv_bid,
-                                    "market_iv_ask": candidate_quote.iv_ask,
-                                }
-                            )
-                            gross = sum(
-                                abs(position.qty)
-                                * MULTIPLIER
-                                * position.last_greeks["vega_pt"]
-                                for position in positions
-                            )
-                            for side, crossed, limit_vol in (
-                                (1, candidate_quote.iv_ask <= market.bid_vol, market.bid_vol),
-                                (-1, candidate_quote.iv_bid >= market.ask_vol, market.ask_vol),
-                            ):
-                                if not crossed:
-                                    continue
-                                greek = self._greeks(candidate_quote, timestamp)
-                                vega_one = greek["vega_pt"] * MULTIPLIER
-                                quantity = contracts_to_trade(
-                                    side, 1.0, vega_one, net_vega, cfg
-                                )
-                                if vega_one > 0:
-                                    quantity = min(
-                                        quantity,
-                                        int(
-                                            max(0.0, cfg.max_gross_vega - gross)
-                                            // vega_one
-                                        ),
-                                    )
-                                if quantity <= 0:
-                                    continue
-                                limit_price = float(
-                                    bs_price(
-                                        spot,
-                                        candidate_quote.K,
-                                        self._time_to_expiry(
-                                            candidate_quote.expiry, timestamp
-                                        ),
-                                        rate,
-                                        dividend,
-                                        limit_vol,
-                                        "C",
-                                    )
-                                )
-                                self._make_pending_order(
-                                    pending_orders,
-                                    symbol=contract["symbol"],
-                                    side=side,
-                                    qty=quantity,
-                                    timestamp=timestamp,
-                                    purpose="entry",
-                                    limit_price=limit_price,
-                                )
-                                gross += quantity * vega_one
-                                last_entry_session = session_idx
-                    elif cfg.strategy == "mm_passive":
-                        quote = mm_quote(
-                            row,
-                            self.forecasts,
-                            forecast_pos,
-                            candidate_quote,
-                            inventory_fraction(net_vega, cfg),
-                            factor,
-                            cfg,
+                        self._make_pending_order(
+                            pending_orders,
+                            symbol=contract["symbol"],
+                            side=signal.side,
+                            qty=quantity if spread_ok else 0,
+                            timestamp=timestamp,
+                            purpose="entry",
                         )
-                        if quote is not None:
-                            if not 0 <= cfg.mm_fill_prob <= 1:
-                                raise ValueError("mm_fill_prob must be between 0 and 1")
-                            if not 0 < cfg.mm_clip_frac <= 1:
-                                raise ValueError("mm_clip_frac must be in (0, 1]")
-                            vega_one = (
-                                self._greeks(candidate_quote, timestamp)["vega_pt"]
-                                * MULTIPLIER
-                            )
-                            gross = sum(
-                                abs(position.qty)
-                                * MULTIPLIER
-                                * position.last_greeks["vega_pt"]
-                                for position in positions
-                            )
-                            placed = False
-                            for side, limit_vol in (
-                                (1, quote["bid_vol"]),
-                                (-1, quote["ask_vol"]),
-                            ):
-                                available_gross = max(
-                                    0.0, cfg.max_gross_vega - gross
-                                )
-                                quantity = contracts_to_trade(
-                                    side,
-                                    cfg.mm_clip_frac,
-                                    vega_one,
-                                    net_vega,
-                                    cfg,
-                                )
-                                if vega_one > 0:
-                                    quantity = min(
-                                        quantity,
-                                        int(available_gross // vega_one),
-                                    )
-                                if quantity <= 0:
-                                    continue
-                                limit_price = float(
-                                    bs_price(
-                                        spot,
-                                        candidate_quote.K,
-                                        self._time_to_expiry(
-                                            candidate_quote.expiry, timestamp
-                                        ),
-                                        rate,
-                                        dividend,
-                                        limit_vol,
-                                        "C",
-                                    )
-                                )
-                                self._make_pending_order(
-                                    pending_orders,
-                                    symbol=contract["symbol"],
-                                    side=side,
-                                    qty=quantity,
-                                    timestamp=timestamp,
-                                    purpose="entry",
-                                    limit_price=limit_price,
-                                    fill_probability=cfg.mm_fill_prob,
-                                )
-                                gross += quantity * vega_one
-                                placed = True
-                            if placed:
-                                last_entry_session = session_idx
-                    else:
-                        signal = make_signal(
-                            timestamp,
-                            row,
-                            candidate_quote.iv,
-                            half_spread_vol,
-                            inventory_fraction(net_vega, cfg),
-                            factor,
-                            cfg,
+                        if quantity > 0 and spread_ok:
+                            last_entry_session = session_idx
+
+            # ---- order-book market making: keep a two-sided quote RESTING on every contract we hold or may trade
+            if (
+                mm_mode
+                and forecast_row is not None
+                and timestamp != last_stock_ts
+                and timestamp not in last_minute_of_session
+                and session_idx > halted_until
+            ):
+                if session_idx not in factor_cache:
+                    factor_cache[session_idx] = calibration_factor(self.forecasts, forecast_pos, cfg.horizon, cfg)
+                mm_row = forecast_row.copy()
+                mm_row["iv"] = candidate_quote.iv if candidate_quote is not None else float("nan")
+                gamma_unit = 0.5 * (0.01 * spot) ** 2 * MULTIPLIER          # $ P&L of a 1% spot move per unit of per-share gamma
+                gamma_cap = cfg.mm_max_gamma_frac * cfg.capital
+                net_gamma_now = sum(p.qty * p.last_greeks["gamma"] for p in positions) * gamma_unit
+                net_vega_now = sum(p.qty * MULTIPLIER * p.last_greeks["vega_pt"] for p in positions)
+                gross_now = sum(abs(p.qty) * MULTIPLIER * p.last_greeks["vega_pt"] for p in positions)
+                mq = book_quote(mm_row, inventory_fraction(net_vega_now, cfg), factor_cache[session_idx], cfg)
+                active = {p.symbol: (p.strike, p.expiry) for p in positions}
+                if contract is not None:
+                    active.setdefault(contract["symbol"], (contract["strike"], contract["expiry"]))
+                for symbol in sorted(active):
+                    strike_k, expiry_k = active[symbol]
+                    t_exp = self._time_to_expiry(expiry_k, timestamp)
+                    if t_exp <= 0:
+                        continue
+                    g_center = bs_greeks(spot, strike_k, t_exp, rate, dividend, max(mq["center_vol"], 1e-3), "C")
+                    vega_one = float(g_center["vega_pt"]) * MULTIPLIER
+                    gamma_one = float(g_center["gamma"]) * gamma_unit
+                    if vega_one <= 0:
+                        continue
+                    ref_quote, ref_bar, ref_exact = get_quote(symbol, expiry_k, strike_k)
+                    data_now = ref_exact and ref_quote is not None and float(ref_bar.get("volume", 0.0)) > 0
+                    mkt_bid = ref_quote.bid if data_now else None
+                    mkt_ask = ref_quote.ask if data_now else None
+                    for side, quote_vol in ((1, mq["bid_vol"]), (-1, mq["ask_vol"])):
+                        want = contracts_to_trade(side, cfg.mm_clip_frac / max(1, len(active)), vega_one, net_vega_now, cfg)
+                        want = min(want, int(max(0.0, cfg.max_gross_vega - gross_now) // vega_one))
+                        if gamma_one > 0:                       # position-aware gamma room on this side
+                            want = min(want, int(max(0.0, gamma_cap - side * net_gamma_now) // gamma_one))
+                        px = float(bs_price(spot, strike_k, t_exp, rate, dividend, quote_vol, "C"))
+                        px = max(math.floor(px * 100 + 1e-9) / 100 if side > 0 else math.ceil(px * 100 - 1e-9) / 100, 0.01)
+                        resting = book.orders(symbol=symbol, side=side, purpose="mm")
+                        for extra in resting[1:]:
+                            book.cancel(extra.id)
+                        kwargs = dict(
+                            market_bid=mkt_bid, market_ask=mkt_ask, post_only=(cfg.strategy == "mm_passive"),
+                            quote_vol=quote_vol, immediate_fill=cfg.mm_immediate_fill,
                         )
-                        signals.append(signal.__dict__)
-                        if signal.side:
-                            quantity = contracts_to_trade(
-                                signal.side,
-                                signal.size_scale,
-                                self._greeks(candidate_quote, timestamp)["vega_pt"]
-                                * MULTIPLIER,
-                                net_vega,
-                                cfg,
+                        if resting:
+                            _, _, new_fills = book.replace(
+                                resting[0], new_limit=px, new_qty=want, ts=timestamp,
+                                price_tol=cfg.mm_requote_price_tol, size_tol=cfg.mm_requote_size_tol, **kwargs,
                             )
-                            spread_ok = (
-                                2 * half_spread_vol * 100
-                                <= cfg.max_spread_vol_pts
-                            )
-                            self._make_pending_order(
-                                pending_orders,
-                                symbol=contract["symbol"],
-                                side=signal.side,
-                                qty=quantity if spread_ok else 0,
-                                timestamp=timestamp,
-                                purpose="entry",
-                            )
-                            if quantity > 0 and spread_ok:
-                                last_entry_session = session_idx
+                        elif want > 0:
+                            _, new_fills = book.post(symbol=symbol, side=side, qty=want, limit=px, ts=timestamp, purpose="mm", **kwargs)
+                        else:
+                            new_fills = []
+                        for nf in new_fills:                     # marketable when sent: filled at the DATA price right now
+                            settle(nf, nf.qty, nf.price, nf.reference, nf.source)
+                            net_vega_now += nf.side * nf.qty * vega_one
+                            gross_now += nf.qty * vega_one
+                            net_gamma_now += nf.side * nf.qty * gamma_one
 
             for position in list(positions):
                 age_sessions = session_idx - position.entry_session
@@ -840,7 +740,7 @@ class MinuteBarEngine:
                     position.exit_pending = True
 
             if (
-                cfg.strategy == "market_maker"
+                mm_mode
                 or abs(-int(round(net_delta)) - shares) >= cfg.hedge_min_shares
                 or (not positions and shares != 0)
             ):
@@ -852,10 +752,15 @@ class MinuteBarEngine:
                 mark = quote.mid if quote is not None else position.last_mid
                 option_value += position.qty * MULTIPLIER * mark
             equity = cash + shares * spot + option_value
+            if halt_active and session_idx > halted_until:      # halt over: restart from here, do not re-trigger on the old peak
+                halt_active = False
+                peak_equity = equity
             peak_equity = max(peak_equity, equity)
             drawdown = (peak_equity - equity) / cfg.capital
             if drawdown > cfg.dd_kill and session_idx > halted_until:
                 halted_until = session_idx + cfg.halt_days
+                halt_active = True
+                kill_events.append(timestamp)
             if session_idx <= halted_until:
                 for position in positions:
                     if not position.exit_pending:
@@ -869,6 +774,9 @@ class MinuteBarEngine:
                             position_id=position.position_id,
                         )
                         position.exit_pending = True
+
+            if timestamp in last_minute_of_session:
+                book.cancel_all(tif="DAY")
 
             total_cost = sum(minute_costs.values())
             intraday_rows.append(
@@ -959,13 +867,32 @@ class MinuteBarEngine:
         trade_frame = pd.DataFrame(trades)
         signal_frame = pd.DataFrame(signals)
         result_summary = summarize(daily, trade_frame, cfg.capital)
+        fills_frame = pd.DataFrame(fills_log)
+        result_summary.update(self._activity_summary(fills_frame, book, len(sessions)))
+        result_summary["n_drawdown_halts"] = len(kill_events)
         return {
             "daily": daily,
             "trades": trade_frame,
             "signals": signal_frame,
             "summary": result_summary,
             "minute": minute_frame,
+            "fills": fills_frame,
         }
+
+    @staticmethod
+    def _activity_summary(fills: pd.DataFrame, book: SimBook, n_sessions: int) -> dict:
+        """How active was the strategy? (Added because a strategy that fills twice in six months is not a market.)"""
+        out = {"n_fills": int(len(fills)), "n_sessions": n_sessions, **{f"book_{k}": int(v) for k, v in book.stats.items()}}
+        if len(fills):
+            out["contracts_traded"] = int(fills["qty"].sum())
+            out["n_buy_fills"] = int((fills["side"] > 0).sum())
+            out["n_sell_fills"] = int((fills["side"] < 0).sum())
+            out["sessions_with_a_fill"] = int(fills["session"].nunique())
+            out["fills_per_session"] = float(len(fills) / max(n_sessions, 1))
+            out["median_minutes_to_fill"] = float(fills["age_minutes"].median())
+            for src, n in fills["source"].value_counts().items():
+                out[f"fills_{src}"] = int(n)
+        return out
 
     def _daily_results(self, minute_frame: pd.DataFrame) -> pd.DataFrame:
         if minute_frame.empty:

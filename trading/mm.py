@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from trading.signal import vol_quantile
 
 
 def forecast_fair_vol(row, c: float = 1.0) -> float:
@@ -76,3 +77,41 @@ def passive_fill(quote, side: int, date, cfg):
         ]
     )
     return bool(rng.random() < p), vol, False
+
+
+def book_quote(row, inv_frac: float, scale_factor: float, cfg) -> dict:
+    """Build a forecast-centered two-sided quote for the intraday simulated book."""
+    loc = float(row["loc"])
+    scale = float(row["scale"]) * scale_factor
+    df = float(row["df"])
+    if not (np.isfinite(scale) and scale > 0 and np.isfinite(df) and df > 0):
+        raise ValueError("forecast scale and degrees of freedom must be finite and positive")
+    if cfg.mm_uncertainty_multiplier < 0:
+        raise ValueError("mm_uncertainty_multiplier must be non-negative")
+
+    fair = vol_quantile(loc, scale, df, 0.5)
+    vol_lo = vol_quantile(loc, scale, df, 0.1)
+    vol_hi = vol_quantile(loc, scale, df, 0.9)
+    half_width = max(
+        cfg.min_quote_half_spread_vol_pts / 100.0,
+        cfg.mm_uncertainty_multiplier * (vol_hi - vol_lo) / 2.0,
+    )
+    if cfg.mm_max_half_width_vol_pts is not None:
+        half_width = min(
+            half_width,
+            max(
+                cfg.mm_max_half_width_vol_pts,
+                cfg.min_quote_half_spread_vol_pts,
+            )
+            / 100.0,
+        )
+    center = fair - cfg.mm_book_inventory_skew * inv_frac * half_width
+    return {
+        "bid_vol": max(center - half_width, 1e-4),
+        "ask_vol": center + half_width,
+        "center_vol": center,
+        "fair_vol": fair,
+        "half_spread": half_width,
+        "vol_lo": vol_lo,
+        "vol_hi": vol_hi,
+    }

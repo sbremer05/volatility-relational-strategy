@@ -154,6 +154,8 @@ def _save_result(result, strategy: str, cfg: TradingConfig, output_dir: Path, ma
     result["daily"].to_csv(run_dir / "daily.csv")
     result["trades"].to_csv(run_dir / "trades.csv", index=False)
     result["signals"].to_csv(run_dir / "signals.csv", index=False)
+    if "fills" in result:
+        result["fills"].to_csv(run_dir / "fills.csv", index=False)
     (run_dir / "summary.json").write_text(
         json.dumps(
             {
@@ -161,11 +163,14 @@ def _save_result(result, strategy: str, cfg: TradingConfig, output_dir: Path, ma
                 "summary": result["summary"],
                 "data": manifest,
                 "execution_assumptions": {
-                    "signal_timing": "signals use completed minute bars; orders first execute on a later minute bar",
+                    "signal_timing": "directional signals use completed minute bars; new orders cannot fill on the bar that generated them",
                     "option_price_source": "trade OHLC bars; not historical bid/ask quotes",
                     "market_order_fill": "next eligible minute close plus/minus configured estimated half-spread",
-                    "limit_order_fill": "bar high/low crosses model limit; queue position is not available",
-                    "passive_fill_chance": cfg.mm_fill_prob,
+                    "market_making_book": "quotes persist across minutes; price/size changes beyond configured tolerances cancel and replace",
+                    "resting_quote_fill": "a later bar trades through the limit; touches use mm_touch_fill_prob; gap-through fills use the bar open",
+                    "marketable_when_sent": "immediate fills use the estimated data bid/ask; mm_passive is post-only",
+                    "fill_size": "bar volume is capped by mm_participation, shared in order time priority",
+                    "not_modeled": "queue position, hidden liquidity, market impact, and buying power/margin",
                     "delta_hedging": "SPY shares rebalance on a later minute using the configured cost assumption",
                 },
             },

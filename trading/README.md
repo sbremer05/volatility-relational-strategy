@@ -67,18 +67,35 @@ requested range outside the cache requires Alpaca options-data access, including
 a signed OPRA agreement. Use `--refresh-data` to replace the cache. Results are
 saved under `outputs/intraday_runs/`.
 
-This is an estimated simulation, not quote-accurate execution or proof of trading
-performance. Alpaca option minute bars are trade OHLC, not historical bid/ask quotes;
-the simulator estimates option spread from `--option-half-spread-bps` (with a
-one-cent minimum), charges fees and hedge slippage, and requires a later bar for a
-fill. Limit fills use a bar high/low crossing as a proxy and do not model queue
-position or market impact. `mm_passive` additionally assumes a 10% fill chance when
-a bar touches its limit (`mm_fill_prob`); adjust it with `--set`. Minute-level SPY
-share hedging is modeled, but the option Greeks use European Black-Scholes, not a
-full American-option or volatility-surface model. Compare sensitivity across spread
-and passive-fill assumptions before interpreting results. Buying-power and broker
-margin rules are not modeled, so especially the naked short-call results are not a
-capital-feasibility estimate.
+### Intraday simulated-book market making (`market_maker`, `mm_passive`)
+
+Quotes rest in a simulated order book across minute bars. The event order is
+deliberate: already-resting quotes are checked against each new bar before the
+engine posts or reprices quotes using that bar. Thus a prior quote that crosses
+fills first; a newly submitted marketable quote instead fills immediately at the
+estimated data bid/ask. A quote cannot fill from the same bar that created it.
+
+* A later bar trading through a resting limit fills at our limit; if it opens
+  through the limit, the fill uses the bar open. Touch-only fills use
+  `mm_touch_fill_prob`.
+* Each bar's shared fill budget is `max(1, floor(volume * mm_participation))`
+  contracts, allocated in order time priority. Unchanged quotes keep their
+  priority; significant price or size changes cancel and replace. DAY orders
+  are cancelled at session end.
+* `mm_passive` is post-only. Both strategies use uncertainty-scaled widths,
+  inventory skew, vega limits, and a gamma cap. Opposite fills net FIFO against
+  existing inventory before opening new exposure.
+* `fills.csv` records fill time, source, age, price, reference, limit, and size;
+  the summary reports fills and book activity.
+
+This remains an approximation, not a full market simulation or evidence of
+trading performance. Alpaca option minute bars are trade OHLC, not historical
+bid/ask quotes, so the engine estimates the current bid/ask using
+`--option-half-spread-bps`. It cannot model queue position, hidden liquidity,
+market impact, or adverse selection beyond the observed bar. Delta hedging and
+costs are simulated; Greeks use European Black-Scholes, and buying power/margin
+are not modeled. In particular, short-call results are not a capital-feasibility
+estimate.
 
 ## Two modes (do not mix them up)
 * `synthetic`: BS prices at the day's 30d SPY IV +/- `syn_half_spread_vol_pts`, 45-DTE ATM call, 2019-2026. A MODEL; never call it historical option P&L.
