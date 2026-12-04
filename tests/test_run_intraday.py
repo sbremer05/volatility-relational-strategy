@@ -105,8 +105,8 @@ def test_progress_reporter_shows_completed_bars_and_remaining_time(capsys):
 
     output = capsys.readouterr().out
     assert "0/100 bars" in output
-    assert "100/100 bars (100%)" in output
-    assert "remaining" in output
+    assert "100% 100/100 bars" in output
+    assert "left 0:00:00" in output
 
 
 def test_write_comparison_persists_metrics_daily_pnl_and_plot(tmp_path):

@@ -6,6 +6,7 @@ import argparse
 from datetime import date, datetime, timedelta
 import json
 import math
+import shutil
 from pathlib import Path
 from time import monotonic
 
@@ -102,12 +103,19 @@ def _progress_reporter(
             )
             remaining = _format_duration(eta_seconds)
 
-        message = (
-            f"[{scenario_number}/{scenario_count}] {label} | "
-            f"{completed_bars:,}/{total_bars:,} bars "
-            f"({fraction:.0%}) | elapsed {_format_duration(elapsed)} | "
-            f"remaining {remaining}"
+        prefix = f"[{scenario_number}/{scenario_count}] "
+        suffix = (
+            f" {fraction:.0%} {completed_bars:,}/{total_bars:,} bars | "
+            f"elapsed {_format_duration(elapsed)} | left {remaining}"
         )
+        columns = max(60, shutil.get_terminal_size(fallback=(100, 20)).columns)
+        label_width = max(8, columns - len(prefix) - len(suffix) - 1)
+        short_label = (
+            label
+            if len(label) <= label_width
+            else f"{label[: label_width - 3]}..."
+        )
+        message = f"{prefix}{short_label}{suffix}"
         print(
             "\r" + message.ljust(last_width),
             end="\n" if completed_bars == total_bars else "",

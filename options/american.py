@@ -2,11 +2,34 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 
 from options.black_scholes import bs_greeks, bs_price, implied_vol
 
 
+def _early_exercise_is_impossible_in_tree(
+    spot: float,
+    strike: float,
+    maturity: float,
+    rate: float,
+    dividend: float,
+    volatility: float,
+    steps: int,
+) -> bool:
+    if dividend <= 0 and rate >= 0:
+        return True
+    if maturity <= 0 or rate <= 0 or dividend <= 0:
+        return False
+    dt = maturity / steps
+    highest_tree_spot = spot * np.exp(volatility * np.sqrt(dt) * steps)
+    dividend_carry = -np.expm1(-dividend * dt)
+    strike_carry = -np.expm1(-rate * dt)
+    return highest_tree_spot * dividend_carry <= strike * strike_carry
+
+
+@lru_cache(maxsize=262_144)
 def american_call_price(
     spot: float,
     strike: float,
@@ -17,7 +40,7 @@ def american_call_price(
     *,
     steps: int = 101,
 ) -> float:
-    """Price an American call, allowing exercise at every node of a CRR tree."""
+    """Price an American call with a CRR tree and a low-vol moment-matched fallback."""
     if not all(
         np.isfinite(value)
         for value in (spot, strike, maturity, rate, dividend, volatility)
@@ -27,12 +50,14 @@ def american_call_price(
         raise ValueError("spot, strike, and steps must be positive")
     if maturity <= 0:
         return max(spot - strike, 0.0)
-    if dividend <= 0 and rate >= 0:
+    sigma = max(float(volatility), 1e-8)
+    if _early_exercise_is_impossible_in_tree(
+        spot, strike, maturity, rate, dividend, sigma, steps
+    ):
         return float(
-            bs_price(spot, strike, maturity, rate, dividend, volatility, "C")
+            bs_price(spot, strike, maturity, rate, dividend, sigma, "C")
         )
 
-    sigma = max(float(volatility), 1e-8)
     dt = maturity / steps
     up_log = sigma * np.sqrt(dt)
     up = np.exp(up_log)
@@ -40,14 +65,19 @@ def american_call_price(
     denominator = up - down
     probability = (np.exp((rate - dividend) * dt) - down) / denominator
     if not 0.0 <= probability <= 1.0:
-        raise ValueError(
-            "CRR risk-neutral probability is invalid; increase the tree steps "
-            "or check rate, dividend, and volatility inputs"
-        )
+        forward_growth = np.exp((rate - dividend) * dt)
+        relative_std = np.sqrt(np.expm1(sigma * sigma * dt))
+        up = forward_growth * (1.0 + relative_std)
+        down = forward_growth * (1.0 - relative_std)
+        probability = 0.5
+        up_log = np.log(up)
+        down_log = np.log(down)
+    else:
+        down_log = -up_log
 
     discount = np.exp(-rate * dt)
     nodes = np.arange(steps + 1)
-    terminal_spot = spot * np.exp((2 * nodes - steps) * up_log)
+    terminal_spot = spot * np.exp(nodes * up_log + (steps - nodes) * down_log)
     values = np.maximum(terminal_spot - strike, 0.0)
     for level in range(steps - 1, -1, -1):
         values = discount * (
@@ -55,11 +85,12 @@ def american_call_price(
             + (1.0 - probability) * values[: level + 1]
         )
         nodes = np.arange(level + 1)
-        node_spot = spot * np.exp((2 * nodes - level) * up_log)
+        node_spot = spot * np.exp(nodes * up_log + (level - nodes) * down_log)
         values = np.maximum(values, node_spot - strike)
     return float(values[0])
 
 
+@lru_cache(maxsize=65_536)
 def american_call_implied_vol(
     price: float,
     spot: float,
@@ -79,7 +110,9 @@ def american_call_implied_vol(
         return _american_iv_bisection(
             price, spot, strike, maturity, rate, dividend, steps=steps
         )
-    if dividend <= 0 and rate >= 0:
+    if _early_exercise_is_impossible_in_tree(
+        spot, strike, maturity, rate, dividend, european_iv, steps
+    ):
         return european_iv
 
     volatility = european_iv
@@ -160,6 +193,7 @@ def _american_iv_bisection(
     return 0.5 * (lower + upper)
 
 
+@lru_cache(maxsize=65_536)
 def american_call_greeks(
     spot: float,
     strike: float,
@@ -171,11 +205,9 @@ def american_call_greeks(
     steps: int = 101,
 ) -> dict[str, float]:
     """Return finite-difference Greeks in the same units as ``bs_greeks``."""
-    if dividend <= 0 and rate >= 0:
-        return bs_greeks(
-            spot, strike, maturity, rate, dividend, volatility, "C"
-        )
-    if maturity <= 0:
+    if maturity <= 0 or _early_exercise_is_impossible_in_tree(
+        spot, strike, maturity, rate, dividend, volatility, steps
+    ):
         return bs_greeks(
             spot, strike, maturity, rate, dividend, volatility, "C"
         )

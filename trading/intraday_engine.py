@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 from typing import Any, Callable
 
@@ -25,6 +26,59 @@ from trading.sim_book import SimBook
 
 MULTIPLIER = 100
 NY_TZ = "America/New_York"
+_EUROPEAN_GREEK_KEYS = (
+    "price",
+    "delta",
+    "gamma",
+    "vega",
+    "vega_pt",
+    "theta_year",
+    "theta_day",
+    "rho",
+)
+
+
+@lru_cache(maxsize=65_536)
+def _cached_european_call_price(
+    spot: float,
+    strike: float,
+    maturity: float,
+    rate: float,
+    dividend: float,
+    volatility: float,
+) -> float:
+    return float(
+        bs_price(spot, strike, maturity, rate, dividend, volatility, "C")
+    )
+
+
+@lru_cache(maxsize=65_536)
+def _cached_european_call_greeks(
+    spot: float,
+    strike: float,
+    maturity: float,
+    rate: float,
+    dividend: float,
+    volatility: float,
+) -> tuple[float, ...]:
+    greeks = bs_greeks(
+        spot, strike, maturity, rate, dividend, volatility, "C"
+    )
+    return tuple(float(greeks[key]) for key in _EUROPEAN_GREEK_KEYS)
+
+
+@lru_cache(maxsize=65_536)
+def _cached_european_call_implied_vol(
+    price: float,
+    spot: float,
+    strike: float,
+    maturity: float,
+    rate: float,
+    dividend: float,
+) -> float:
+    return float(
+        implied_vol(price, spot, strike, maturity, rate, dividend, "C", iters=40)
+    )
 
 
 @dataclass
@@ -286,10 +340,13 @@ class MinuteBarEngine:
             return american_call_price(
                 spot, strike, maturity, rate, dividend, volatility
             )
-        return float(
-            bs_price(
-                spot, strike, maturity, rate, dividend, volatility, "C"
-            )
+        return _cached_european_call_price(
+            float(spot),
+            float(strike),
+            float(maturity),
+            float(rate),
+            float(dividend),
+            float(volatility),
         )
 
     def _option_greeks(
@@ -306,8 +363,18 @@ class MinuteBarEngine:
                 spot, strike, maturity, rate, dividend, volatility
             )
             if self.cfg.exercise_style == "american"
-            else bs_greeks(
-                spot, strike, maturity, rate, dividend, volatility, "C"
+            else dict(
+                zip(
+                    _EUROPEAN_GREEK_KEYS,
+                    _cached_european_call_greeks(
+                        float(spot),
+                        float(strike),
+                        float(maturity),
+                        float(rate),
+                        float(dividend),
+                        float(volatility),
+                    ),
+                )
             )
         )
         return {key: float(value) for key, value in greeks.items()}
@@ -322,11 +389,15 @@ class MinuteBarEngine:
         volatility: float,
     ) -> float:
         if self.cfg.exercise_style == "european":
-            return float(
-                bs_greeks(
-                    spot, strike, maturity, rate, dividend, volatility, "C"
-                )["vega"]
+            greeks = _cached_european_call_greeks(
+                float(spot),
+                float(strike),
+                float(maturity),
+                float(rate),
+                float(dividend),
+                float(volatility),
             )
+            return greeks[3]
         step = max(1e-4, volatility * 1e-3)
         upper = self._option_price(
             spot, strike, maturity, rate, dividend, volatility + step
@@ -350,8 +421,13 @@ class MinuteBarEngine:
             return american_call_implied_vol(
                 price, spot, strike, maturity, rate, dividend
             )
-        return float(
-            implied_vol(price, spot, strike, maturity, rate, dividend, "C", iters=40)
+        return _cached_european_call_implied_vol(
+            float(price),
+            float(spot),
+            float(strike),
+            float(maturity),
+            float(rate),
+            float(dividend),
         )
 
     @staticmethod

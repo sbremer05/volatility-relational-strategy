@@ -147,6 +147,9 @@ zero risk-free rate and the conventional `sqrt(252)` annualization factor;
 annualized return is CAGR using 252 trading sessions per year.
 While simulations run, the terminal shows the current scenario, processed
 minute bars, elapsed time, and estimated remaining time for the full comparison.
+Scalar American-tree and European pricing results are cached in memory and reused
+across scenarios in the same command when their pricing inputs match. The cache
+is bounded and is not retained between separate command invocations.
 
 The configured starting capital is the simulation's initial equity, not a
 broker margin estimate. Buying power and margin are not modeled, so actual
