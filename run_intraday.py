@@ -58,6 +58,13 @@ def _format_duration(seconds: float) -> str:
     return str(timedelta(seconds=max(0, round(seconds))))
 
 
+def _create_run_dir(output_dir: Path, now: datetime | None = None) -> Path:
+    timestamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S_%f")
+    run_dir = output_dir / timestamp
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
+
+
 def _progress_reporter(
     label: str,
     scenario_number: int,
@@ -255,6 +262,13 @@ def _save_result(
                     "ann_return": "geometric annualized return (CAGR) using 252 trading sessions per year",
                     "capital": "configured initial simulated equity; broker buying power and margin are not modeled",
                 },
+                "capital_utilization_conventions": {
+                    "gross_exposure": "minute-level sum of absolute marked option values and absolute SPY hedge notional",
+                    "long_position_value": "minute-level marked value of long options and long SPY shares; short positions are excluded",
+                    "percentage": "measured against configured starting capital",
+                    "max_and_average": "maximum and arithmetic average across minute bars; daily.csv reports the same statistics per session",
+                    "limitation": "exposure and long-position value are not broker margin, buying power, or funds reserved for short positions",
+                },
                 "execution_assumptions": {
                     "signal_timing": "directional signals use completed minute bars; new orders cannot fill on the bar that generated them",
                     "option_price_source": "trade OHLC bars; not historical bid/ask quotes",
@@ -320,12 +334,9 @@ def _write_comparison(
     rows: list[dict],
     daily_curves: list[tuple[str, pd.DataFrame]],
     output_dir: Path,
-    start: date,
-    end: date,
 ) -> Path:
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    comparison_dir = output_dir / f"comparison_{start}_{end}_{timestamp}"
-    comparison_dir.mkdir(parents=True, exist_ok=False)
+    comparison_dir = output_dir / "comparison"
+    comparison_dir.mkdir(parents=True, exist_ok=True)
 
     pd.DataFrame(rows).to_csv(comparison_dir / "comparison.csv", index=False)
     daily_frames = []
@@ -456,6 +467,7 @@ def main():
         args.exercise_style,
         args.compare_exercise_styles,
     )
+    run_dir = _create_run_dir(args.output_dir)
     rows = []
     daily_curves = []
     completed_durations = []
@@ -498,7 +510,7 @@ def main():
             result,
             strategy,
             cfg,
-            args.output_dir,
+            run_dir,
             manifest,
             run_label=scenario_label,
         )
@@ -528,7 +540,7 @@ def main():
         daily_curves.append((scenario_label, result["daily"].copy()))
 
     comparison_dir = _write_comparison(
-        rows, daily_curves, args.output_dir, args.start, args.end
+        rows, daily_curves, run_dir
     )
     table_columns = [
         "strategy",
@@ -540,6 +552,10 @@ def main():
         "annualized_return_pct",
         "annualized_sharpe",
         "max_drawdown_pct",
+        "max_gross_exposure_pct",
+        "avg_gross_exposure_pct",
+        "max_long_position_value_pct",
+        "avg_long_position_value_pct",
         "n_trades",
         "n_fills",
         "modeled_option_marks",

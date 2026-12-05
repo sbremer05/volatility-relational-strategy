@@ -1,9 +1,10 @@
 import json
-from datetime import date
+from datetime import date, datetime
 
 import pandas as pd
 
 from run_intraday import (
+    _create_run_dir,
     _default_date_range,
     _exercise_scenarios,
     _progress_reporter,
@@ -59,6 +60,32 @@ def test_save_result_writes_fills_and_book_assumptions(tmp_path):
     assumptions = json.loads((run_dir / "summary.json").read_text())["execution_assumptions"]
     assert "persist across minutes" in assumptions["market_making_book"]
     assert "mm_touch_fill_prob" in assumptions["resting_quote_fill"]
+
+
+def test_timestamped_run_folder_contains_scenario_outputs(tmp_path):
+    run_dir = _create_run_dir(
+        tmp_path, datetime(2026, 12, 5, 11, 25, 11, 123456)
+    )
+
+    assert run_dir == tmp_path / "20261205_112511_123456"
+    assert run_dir.is_dir()
+    scenario_dir = _save_result(
+        {
+            "daily": pd.DataFrame({"day_pnl": [1.0]}),
+            "trades": pd.DataFrame({"symbol": ["SPY"]}),
+            "signals": pd.DataFrame({"signal": [0]}),
+            "summary": {},
+        },
+        "prob",
+        TradingConfig(start="2025-01-01", end="2025-01-02"),
+        run_dir,
+        {},
+    )
+    assert scenario_dir.parent == run_dir
+    assert (scenario_dir / "daily.csv").exists()
+    assert _create_run_dir(
+        tmp_path, datetime(2026, 12, 5, 11, 25, 11, 123457)
+    ) != run_dir
 
 
 def test_compare_widths_runs_directional_baselines_and_both_market_makers():
@@ -118,11 +145,10 @@ def test_write_comparison_persists_metrics_daily_pnl_and_plot(tmp_path):
     output = _write_comparison(
         [{"scenario": "market_maker_width_0p5", "total_pnl": 6.0}],
         [("market_maker_width_0p5", daily)],
-        tmp_path,
-        date(2025, 1, 2),
-        date(2025, 1, 3),
+        tmp_path / "20261205_112511_123456",
     )
 
+    assert output == tmp_path / "20261205_112511_123456" / "comparison"
     assert pd.read_csv(output / "comparison.csv")["total_pnl"].tolist() == [6.0]
     saved_daily = pd.read_csv(output / "daily_pnl.csv")
     assert saved_daily["cumulative_pnl"].tolist() == [10.0, 6.0]

@@ -192,6 +192,24 @@ def test_intraday_engine_delays_orders_and_reconciles_daily_equity():
     assert len(result["trades"]) == 1
     assert result["trades"].iloc[0]["entry_date"] > timestamps[0]
     assert result["trades"].iloc[0]["contracts"] > 0
+    minute = result["minute"]
+    daily = result["daily"]
+    assert (minute["gross_exposure"] >= minute["long_position_value"]).all()
+    assert minute["gross_exposure"].max() > 0
+    assert result["summary"]["max_gross_exposure"] == pytest.approx(
+        minute["gross_exposure"].max()
+    )
+    assert result["summary"]["avg_gross_exposure_pct"] == pytest.approx(
+        minute["gross_exposure_pct"].mean()
+    )
+    for session, observations in minute.groupby("session"):
+        row = daily.loc[pd.Timestamp(session)]
+        assert row["max_gross_exposure"] == pytest.approx(
+            observations["gross_exposure"].max()
+        )
+        assert row["avg_long_position_value_pct"] == pytest.approx(
+            observations["long_position_value_pct"].mean()
+        )
     attributed = result["daily"][
         [
             "pnl_delta",

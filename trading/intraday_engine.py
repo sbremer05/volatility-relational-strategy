@@ -38,6 +38,18 @@ _EUROPEAN_GREEK_KEYS = (
 )
 
 
+def _utilization_summary(observations: pd.DataFrame) -> dict[str, float]:
+    summary = {}
+    for metric in ("gross_exposure", "long_position_value"):
+        values = observations[metric].astype(float)
+        percentages = observations[f"{metric}_pct"].astype(float)
+        summary[f"max_{metric}"] = float(values.max())
+        summary[f"avg_{metric}"] = float(values.mean())
+        summary[f"max_{metric}_pct"] = float(percentages.max())
+        summary[f"avg_{metric}_pct"] = float(percentages.mean())
+    return summary
+
+
 @lru_cache(maxsize=65_536)
 def _cached_european_call_price(
     spot: float,
@@ -1067,10 +1079,28 @@ class MinuteBarEngine:
                 pending_hedge_target = -int(round(net_delta))
 
             option_value = 0.0
+            gross_option_value = 0.0
+            long_option_value = 0.0
             for position in positions:
                 quote = quote_for(position)
                 mark = quote.mid if quote is not None else position.last_mid
                 option_value += position.qty * MULTIPLIER * mark
+                position_value = abs(position.qty) * MULTIPLIER * mark
+                gross_option_value += position_value
+                if position.qty > 0:
+                    long_option_value += position_value
+            gross_exposure = abs(shares) * spot + gross_option_value
+            long_position_value = max(shares, 0) * spot + long_option_value
+            gross_exposure_pct = (
+                100.0 * gross_exposure / cfg.capital
+                if cfg.capital > 0
+                else float("nan")
+            )
+            long_position_value_pct = (
+                100.0 * long_position_value / cfg.capital
+                if cfg.capital > 0
+                else float("nan")
+            )
             equity = cash + shares * spot + option_value
             if halt_active and session_idx > halted_until:      # halt over: restart from here, do not re-trigger on the old peak
                 halt_active = False
@@ -1105,6 +1135,10 @@ class MinuteBarEngine:
                     "session": pd.Timestamp(session_date),
                     "spot": spot,
                     "equity": equity,
+                    "gross_exposure": gross_exposure,
+                    "gross_exposure_pct": gross_exposure_pct,
+                    "long_position_value": long_position_value,
+                    "long_position_value_pct": long_position_value_pct,
                     "pnl_delta": raw_components["delta"],
                     "pnl_gamma": raw_components["gamma"],
                     "pnl_theta": raw_components["theta"],
@@ -1187,6 +1221,10 @@ class MinuteBarEngine:
             intraday_rows[-1]["n_positions"] = 0
             intraday_rows[-1]["net_delta_opt"] = 0.0
             intraday_rows[-1]["net_vega"] = 0.0
+            intraday_rows[-1]["gross_exposure"] = 0.0
+            intraday_rows[-1]["gross_exposure_pct"] = 0.0
+            intraday_rows[-1]["long_position_value"] = 0.0
+            intraday_rows[-1]["long_position_value_pct"] = 0.0
             for key, value in final_costs.items():
                 intraday_rows[-1][key] += value
 
@@ -1195,6 +1233,7 @@ class MinuteBarEngine:
         trade_frame = pd.DataFrame(trades)
         signal_frame = pd.DataFrame(signals)
         result_summary = summarize(daily, trade_frame, cfg.capital)
+        result_summary.update(_utilization_summary(minute_frame))
         fills_frame = pd.DataFrame(fills_log)
         result_summary.update(self._activity_summary(fills_frame, book, len(sessions)))
         result_summary["exercise_style"] = cfg.exercise_style
@@ -1261,6 +1300,7 @@ class MinuteBarEngine:
                     "date": session,
                     "spot": float(last["spot"]),
                     "equity": float(last["equity"]),
+                    **_utilization_summary(group),
                     "day_pnl": day_pnl,
                     "pnl_delta": pnl_delta,
                     "pnl_gamma": pnl_gamma,

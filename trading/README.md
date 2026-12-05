@@ -72,8 +72,9 @@ and Alpaca's indicative options feed, and caches CSVs under the ignored
 `APCA_API_SECRET_KEY` to the ignored `.env` file before downloading. Reusing a
 valid cache does not make an options-data request. A first download, refresh, or
 requested range outside the cache requires Alpaca options-data access, including
-a signed OPRA agreement. Use `--refresh-data` to replace the cache. Results are
-saved under `outputs/intraday_runs/`.
+a signed OPRA agreement. Use `--refresh-data` to replace the cache. Each
+simulation command saves all results under one timestamped folder in
+`outputs/intraday_runs/`.
 
 ### Intraday simulated-book market making (`market_maker`, `mm_passive`)
 
@@ -137,14 +138,22 @@ schedule. The American run therefore values early-exercise rights but does not
 reconstruct exact ex-dividend exercise/assignment events. Any position still
 open at expiry is settled physically at intrinsic value.
 
-Every run saves `daily.csv`, `trades.csv`, `signals.csv`, `fills.csv`, and
-`summary.json` under its strategy output directory. Compare commands also save
-a timestamped folder under `outputs/intraday_runs/` containing `comparison.csv`,
-long-form `daily_pnl.csv`, and `cumulative_pnl.png`. The comparison includes the
+Every simulation command creates
+`outputs/intraday_runs/<YYYYMMDD_HHMMSS_microseconds>/`. Each scenario saves
+`daily.csv`, `trades.csv`, `signals.csv`, `fills.csv`, and `summary.json` in a
+strategy-specific subfolder there. The `comparison/` subfolder contains
+`comparison.csv`, long-form `daily_pnl.csv`, and `cumulative_pnl.png`. The
+comparison includes the
 configured starting capital, total return, geometric annualized return, and
 annualized Sharpe ratio. Sharpe is computed from daily equity returns with a
 zero risk-free rate and the conventional `sqrt(252)` annualization factor;
 annualized return is CAGR using 252 trading sessions per year.
+Daily results and summaries also report gross marked exposure (absolute option
+values plus absolute SPY hedge notional) and long-position value (long options
+and long SPY shares only), each in dollars and as a percentage of starting
+capital. Maxima and averages are computed across minute bars and summarized
+per session in `daily.csv`; these are exposure measures, not broker margin or
+cash reserved for short positions.
 While simulations run, the terminal shows the current scenario, processed
 minute bars, elapsed time, and estimated remaining time for the full comparison.
 Scalar American-tree and European pricing results are cached in memory and reused
