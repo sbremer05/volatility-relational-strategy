@@ -19,7 +19,7 @@ python main.py build-data                  # Bloomberg .xlsx -> data/processed/*
 python main.py validate                    # outputs/tables/data_validation.md
 python main.py forecast --horizon 21       # Bayes vs benchmarks, tables + plots
 python main.py explain  --horizon 21       # what the model believes as of the last data date
-python main.py sweep --grid configs/sweep_example.yaml
+python main.py sweep --grid config/sweep_example.yaml
 python -m pytest -q                        # 12 tests incl. no-look-ahead checks
 python playground.py                       # scratchpad: edit and run
 ```
@@ -81,5 +81,5 @@ src/data_validation.py report                         src/bayesian_model.py     
 src/walkforward.py     walk-forward + weighting       src/volatility_models.py     benchmarks
 src/evaluation.py      losses, DM, regimes            src/context_sweep.py         grid sweeps
 src/experiment.py      one-spec runner                src/visualization.py         plots
-configs/sweep_example.yaml   tests/   playground.py   docs/HANDOFF.md  docs/DATA_NOTES.md
+config/sweep_example.yaml   tests/   playground.py   docs/HANDOFF.md  docs/DATA_NOTES.md
 ```

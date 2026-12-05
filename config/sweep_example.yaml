@@ -1,13 +1,14 @@
-# Used by: python main.py sweep --grid configs/sweep_example.yaml
+# Used by: python main.py sweep --grid config/sweep_example.yaml
 # Every key must be a ContextSpec field. Lists are crossed (cartesian product).
 # base: fixed overrides applied to every spec
 # grid: fields to sweep
+
+holdout_start: "2024-01-01"
 
 base:
   test_start: "2018-06-01"
   # forecast every 3rd day for speed; set 1 for final numbers
   eval_every: 3
-  holdout_start: "2024-01-01"
 
 grid:
   horizon: [5, 10, 21, 63]

@@ -5,7 +5,7 @@ python main.py build-data                       # parse Bloomberg xlsx -> data/p
 python main.py validate                         # data validation report
 python main.py forecast --horizon 21            # one context: Bayes vs benchmarks, tables + plots
 python main.py forecast --horizon 10 --set train_window=504 --set half_life=126
-python main.py sweep --grid configs/sweep_example.yaml
+python main.py sweep --grid config/sweep_example.yaml
 python main.py explain --horizon 21             # latest posterior coefficients + today's predictive dist.
 
 Any ContextSpec field can be overridden with  --set field= alue  (python literal; lists as [5,10,21]).

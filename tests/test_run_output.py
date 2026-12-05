@@ -1,13 +1,25 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import yaml
 
 from forecasting.spec import ContextSpec
 from forecasting import context_sweep
 from forecasting.feature_engineering import FeatureSet
 from forecasting.run_output import create_run_dir, write_run_details
 from forecasting.visualization import calibration, forecast_vs_actual
+
+
+def test_example_sweep_config_only_passes_context_fields_as_base():
+    config_path = (
+        Path(__file__).resolve().parents[1] / "config" / "sweep_example.yaml"
+    )
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+
+    assert config["holdout_start"] == "2024-01-01"
+    ContextSpec().with_(**config["base"])
 
 
 def test_run_directories_are_unique_and_details_are_json(tmp_path):
