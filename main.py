@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from config import PROC_DIR
+from config import PROC_DIR, TABLE_DIR
 from forecasting import ContextSpec, context_sweep, visualization as viz
 from core import data_loader
 from forecasting.bayesian_model import prob_exceed
@@ -44,6 +44,17 @@ def _market() -> pd.DataFrame:
         return data_loader.build_processed()[0]
 
     return data_loader.load_processed()
+
+
+def _export_trading_forecast(
+    forecasts: pd.DataFrame,
+    horizon: int,
+    output_dir=TABLE_DIR,
+):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    forecast_path = output_dir / f"bayes_forecasts_h{horizon}.csv"
+    forecasts.to_csv(forecast_path, index_label="date")
+    return forecast_path
 
 
 def _spec_from_args(a) -> ContextSpec:
@@ -82,6 +93,7 @@ def cmd_forecast(a):
     print(f"Context: {spec}\n")
 
     res = run_suite(mkt, spec, benchmarks = benchmarks)
+    trading_forecast_path = _export_trading_forecast(res.bayes, spec.horizon)
     res.metrics.to_csv(run_dir / "metrics.csv")
     res.regimes.to_csv(run_dir / "regimes.csv")
     res.bayes.to_csv(run_dir / "bayes_forecasts.csv", index_label = "date")
@@ -112,9 +124,11 @@ def cmd_forecast(a):
             "figures/forecast_vs_actual.png",
             "figures/calibration.png",
         ],
+        "trading_forecast_export": str(trading_forecast_path),
     })
     write_run_details(run_dir, details)
     print(f"\nSaved this forecast run to {run_dir}")
+    print(f"Trading forecast saved to {trading_forecast_path}")
 
 
 def cmd_sweep(a):

@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 import json
 import math
 import shutil
 from pathlib import Path
 from time import monotonic
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import pandas as pd
 
 from config import OUT_DIR, ROOT
@@ -26,6 +23,14 @@ from trading.alpaca_history import (
 )
 from trading.config import TradingConfig
 from trading.intraday_engine import MinuteBarEngine
+from trading.run_output import (
+    create_run_dir,
+    scenario_output_dir,
+    save_scenario_outputs,
+    utc_now,
+    write_comparison_outputs,
+    write_run_details,
+)
 
 FORECAST_DIR = OUT_DIR / "tables"
 STRATEGIES = (
@@ -56,13 +61,6 @@ def _coerce(value: str):
 
 def _format_duration(seconds: float) -> str:
     return str(timedelta(seconds=max(0, round(seconds))))
-
-
-def _create_run_dir(output_dir: Path, now: datetime | None = None) -> Path:
-    timestamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S_%f")
-    run_dir = output_dir / timestamp
-    run_dir.mkdir(parents=True, exist_ok=False)
-    return run_dir
 
 
 def _progress_reporter(
@@ -243,56 +241,50 @@ def _save_result(
     *,
     run_label: str | None = None,
 ):
-    run_dir = output_dir / f"{run_label or strategy}_{cfg.start}_{cfg.end}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    result["daily"].to_csv(run_dir / "daily.csv")
-    result["trades"].to_csv(run_dir / "trades.csv", index=False)
-    result["signals"].to_csv(run_dir / "signals.csv", index=False)
-    if "fills" in result:
-        result["fills"].to_csv(run_dir / "fills.csv", index=False)
-    (run_dir / "summary.json").write_text(
-        json.dumps(
-            {
-                "config": cfg.to_dict(),
-                "summary": result["summary"],
-                "data": manifest,
-                "performance_conventions": {
-                    "annualization_days": 252,
-                    "sharpe": "annualized from daily equity returns using sqrt(252), with a zero risk-free rate",
-                    "ann_return": "geometric annualized return (CAGR) using 252 trading sessions per year",
-                    "capital": "configured initial simulated equity; broker buying power and margin are not modeled",
-                },
-                "capital_utilization_conventions": {
-                    "gross_exposure": "minute-level sum of absolute marked option values and absolute SPY hedge notional",
-                    "long_position_value": "minute-level marked value of long options and long SPY shares; short positions are excluded",
-                    "percentage": "measured against configured starting capital",
-                    "max_and_average": "maximum and arithmetic average across minute bars; daily.csv reports the same statistics per session",
-                    "limitation": "exposure and long-position value are not broker margin, buying power, or funds reserved for short positions",
-                },
-                "execution_assumptions": {
-                    "signal_timing": "directional signals use completed minute bars; new orders cannot fill on the bar that generated them",
-                    "option_price_source": "trade OHLC bars; not historical bid/ask quotes",
-                    "option_valuation": (
-                        "American CRR binomial tree with continuous dividend yield"
-                        if cfg.exercise_style == "american"
-                        else "European Black-Scholes with continuous dividend yield"
-                    ),
-                    "market_order_fill": "next eligible minute close plus/minus configured estimated half-spread",
-                    "market_making_book": "quotes persist across minutes; price/size changes beyond configured tolerances cancel and replace",
-                    "resting_quote_fill": "a later bar trades through the limit; touches use mm_touch_fill_prob; gap-through fills use the bar open",
-                    "marketable_when_sent": "immediate fills use the estimated data bid/ask; mm_passive is post-only",
-                    "fill_size": "max(1, floor(bar volume * mm_participation)) contracts, shared in order time priority",
-                    "not_modeled": "queue position, hidden liquidity, market impact, and buying power/margin",
-                    "delta_hedging": "SPY shares rebalance on a later minute using the configured cost assumption",
-                },
-            },
-            indent=2,
-            default=str,
-        )
-        + "\n",
-        encoding="utf-8",
+    run_dir = scenario_output_dir(
+        output_dir, run_label or strategy, cfg.start, cfg.end
     )
-    return run_dir
+    return save_scenario_outputs(
+        run_dir,
+        config=cfg.to_dict(),
+        summary=result["summary"],
+        daily=result["daily"],
+        trades=result["trades"],
+        signals=result["signals"],
+        fills=result.get("fills"),
+        metadata={
+            "data": manifest,
+            "performance_conventions": {
+                "annualization_days": 252,
+                "sharpe": "annualized from daily equity returns using sqrt(252), with a zero risk-free rate",
+                "ann_return": "geometric annualized return (CAGR) using 252 trading sessions per year",
+                "capital": "configured initial simulated equity; broker buying power and margin are not modeled",
+            },
+            "capital_utilization_conventions": {
+                "gross_exposure": "minute-level sum of absolute marked option values and absolute SPY hedge notional",
+                "long_position_value": "minute-level marked value of long options and long SPY shares; short positions are excluded",
+                "percentage": "measured against configured starting capital",
+                "max_and_average": "maximum and arithmetic average across minute bars; daily.csv reports the same statistics per session",
+                "limitation": "exposure and long-position value are not broker margin, buying power, or funds reserved for short positions",
+            },
+            "execution_assumptions": {
+                "signal_timing": "directional signals use completed minute bars; new orders cannot fill on the bar that generated them",
+                "option_price_source": "trade OHLC bars; not historical bid/ask quotes",
+                "option_valuation": (
+                    "American CRR binomial tree with continuous dividend yield"
+                    if cfg.exercise_style == "american"
+                    else "European Black-Scholes with continuous dividend yield"
+                ),
+                "market_order_fill": "next eligible minute close plus/minus configured estimated half-spread",
+                "market_making_book": "quotes persist across minutes; price/size changes beyond configured tolerances cancel and replace",
+                "resting_quote_fill": "a later bar trades through the limit; touches use mm_touch_fill_prob; gap-through fills use the bar open",
+                "marketable_when_sent": "immediate fills use the estimated data bid/ask; mm_passive is post-only",
+                "fill_size": "max(1, floor(bar volume * mm_participation)) contracts, shared in order time priority",
+                "not_modeled": "queue position, hidden liquidity, market impact, and buying power/margin",
+                "delta_hedging": "SPY shares rebalance on a later minute using the configured cost assumption",
+            },
+        },
+    )
 
 
 def _format_width(value: float) -> str:
@@ -328,49 +320,6 @@ def _exercise_scenarios(
         for scenario in scenarios
         for style in styles
     ]
-
-
-def _write_comparison(
-    rows: list[dict],
-    daily_curves: list[tuple[str, pd.DataFrame]],
-    output_dir: Path,
-) -> Path:
-    comparison_dir = output_dir / "comparison"
-    comparison_dir.mkdir(parents=True, exist_ok=True)
-
-    pd.DataFrame(rows).to_csv(comparison_dir / "comparison.csv", index=False)
-    daily_frames = []
-    figure, axis = plt.subplots(figsize=(12, 6))
-    for label, daily in daily_curves:
-        ordered = daily.sort_index()
-        dates = pd.to_datetime(ordered.index)
-        cumulative_pnl = ordered["day_pnl"].cumsum()
-        axis.plot(dates, cumulative_pnl, label=label)
-        daily_frames.append(
-            pd.DataFrame(
-                {
-                    "date": dates,
-                    "scenario": label,
-                    "daily_pnl": ordered["day_pnl"].to_numpy(),
-                    "cumulative_pnl": cumulative_pnl.to_numpy(),
-                    "equity": ordered["equity"].to_numpy(),
-                }
-            )
-        )
-    axis.axhline(0.0, color="black", linewidth=0.8)
-    axis.set(title="Cumulative P&L by strategy", xlabel="Date", ylabel="P&L ($)")
-    axis.grid(alpha=0.25)
-    if daily_curves:
-        axis.legend()
-    figure.tight_layout()
-    figure.savefig(comparison_dir / "cumulative_pnl.png", dpi=150)
-    plt.close(figure)
-
-    if daily_frames:
-        pd.concat(daily_frames, ignore_index=True).to_csv(
-            comparison_dir / "daily_pnl.csv", index=False
-        )
-    return comparison_dir
 
 
 def main():
@@ -467,7 +416,35 @@ def main():
         args.exercise_style,
         args.compare_exercise_styles,
     )
-    run_dir = _create_run_dir(args.output_dir)
+    run_dir = create_run_dir(args.output_dir)
+    scenario_labels = [
+        label if label.endswith(f"_{style}") else f"{label}_{style}"
+        for _, _, label, style in scenarios
+    ]
+    run_details = {
+        "status": "started",
+        "started_at": utc_now(),
+        "command": "run_intraday",
+        "parameters": {
+            "horizon": args.horizon,
+            "start": args.start,
+            "end": args.end,
+            "strategy": args.strategy,
+            "compare": args.compare,
+            "compare_widths": args.compare_widths,
+            "exercise_style": args.exercise_style,
+            "compare_exercise_styles": args.compare_exercise_styles,
+            "stock_feed": args.stock_feed,
+            "target_dte": args.target_dte,
+            "min_dte": args.min_dte,
+            "max_dte": args.max_dte,
+            "option_half_spread_bps": args.option_half_spread_bps,
+            "max_option_stale_minutes": args.max_option_stale_minutes,
+            "history_dir": args.history_dir,
+        },
+        "scenarios": scenario_labels,
+    }
+    write_run_details(run_dir, run_details)
     rows = []
     daily_curves = []
     completed_durations = []
@@ -506,7 +483,7 @@ def main():
             option_half_spread_bps=args.option_half_spread_bps,
             max_option_stale_minutes=args.max_option_stale_minutes,
         ).run(progress_callback=progress_callback)
-        run_dir = _save_result(
+        scenario_dir = _save_result(
             result,
             strategy,
             cfg,
@@ -534,14 +511,20 @@ def main():
                 "annualized_sharpe": summary.get("sharpe"),
                 "annualized_vol_pct": 100.0 * summary.get("ann_vol", float("nan")),
                 "max_drawdown_pct": 100.0 * summary.get("max_drawdown", float("nan")),
-                "output": str(run_dir),
+                "output": str(scenario_dir),
             }
         )
         daily_curves.append((scenario_label, result["daily"].copy()))
 
-    comparison_dir = _write_comparison(
-        rows, daily_curves, run_dir
+    comparison_dir = write_comparison_outputs(rows, daily_curves, run_dir)
+    run_details.update(
+        {
+            "status": "completed",
+            "completed_at": utc_now(),
+            "comparison_directory": str(comparison_dir),
+        }
     )
+    write_run_details(run_dir, run_details)
     table_columns = [
         "strategy",
         "exercise_style",
@@ -563,6 +546,7 @@ def main():
     ]
     print(pd.DataFrame(rows).set_index("scenario")[table_columns].round(3).to_string())
     print(f"\nComparison files: {comparison_dir}")
+    print(f"Saved this intraday run to {run_dir}")
 
 
 if __name__ == "__main__":

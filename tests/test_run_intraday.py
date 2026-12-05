@@ -1,19 +1,22 @@
 import json
-from datetime import date, datetime
+from datetime import date
 
 import pandas as pd
 
 from run_intraday import (
-    _create_run_dir,
     _default_date_range,
     _exercise_scenarios,
     _progress_reporter,
     _save_result,
     _scenario_plan,
-    _write_comparison,
 )
 from trading.alpaca_history import latest_completed_weekday
 from trading.config import TradingConfig
+from trading.run_output import (
+    create_run_dir,
+    scenario_output_dir,
+    write_comparison_outputs,
+)
 
 
 def test_default_range_reuses_recent_complete_six_month_cache(tmp_path):
@@ -63,11 +66,10 @@ def test_save_result_writes_fills_and_book_assumptions(tmp_path):
 
 
 def test_timestamped_run_folder_contains_scenario_outputs(tmp_path):
-    run_dir = _create_run_dir(
-        tmp_path, datetime(2026, 12, 5, 11, 25, 11, 123456)
-    )
+    run_dir = create_run_dir(tmp_path)
 
-    assert run_dir == tmp_path / "20261205_112511_123456"
+    assert run_dir.parent == tmp_path
+    assert len(run_dir.name) == 22
     assert run_dir.is_dir()
     scenario_dir = _save_result(
         {
@@ -82,10 +84,11 @@ def test_timestamped_run_folder_contains_scenario_outputs(tmp_path):
         {},
     )
     assert scenario_dir.parent == run_dir
+    assert scenario_dir == scenario_output_dir(
+        run_dir, "prob", "2025-01-01", "2025-01-02"
+    )
     assert (scenario_dir / "daily.csv").exists()
-    assert _create_run_dir(
-        tmp_path, datetime(2026, 12, 5, 11, 25, 11, 123457)
-    ) != run_dir
+    assert create_run_dir(tmp_path) != run_dir
 
 
 def test_compare_widths_runs_directional_baselines_and_both_market_makers():
@@ -142,7 +145,7 @@ def test_write_comparison_persists_metrics_daily_pnl_and_plot(tmp_path):
         index=pd.to_datetime(["2025-01-02", "2025-01-03"]),
     )
 
-    output = _write_comparison(
+    output = write_comparison_outputs(
         [{"scenario": "market_maker_width_0p5", "total_pnl": 6.0}],
         [("market_maker_width_0p5", daily)],
         tmp_path / "20261205_112511_123456",

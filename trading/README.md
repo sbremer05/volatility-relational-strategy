@@ -38,12 +38,27 @@ simulation, described in their own section.
 ```
 python main.py forecast --horizon 21                  # once: writes outputs/tables/bayes_forecasts_h21.csv
 python run_trading.py --mode synthetic --compare      # directional baselines plus market_maker
+python run_trading.py --mode synthetic --compare-widths 0.1 0.25 0.5 1.0
+python run_trading.py --mode real --compare-widths 0.1 0.25 0.5 1.0
 python run_trading.py --mode synthetic --strategy market_maker --set uncertainty_multiplier=1.0
 python run_trading.py --mode real --compare
 python run_trading.py --mode synthetic --strategy prob --set conf_long=0.7 --set conf_short=0.8 --set interval_scale=1.0
 python -m pytest tests/test_trading_engine.py -q
 ```
-Outputs: `outputs/trading_runs/<mode>_<strategy>/{daily,trades,signals}.csv, summary.json`.
+Each `run_trading.py` invocation saves to
+`outputs/trading_runs/<YYYYMMDD_HHMMSS_microseconds>/`. Scenario subfolders
+use the scenario name and effective date range, and contain `daily.csv`,
+`trades.csv`, `signals.csv`, and `summary.json`; the run root contains
+`run_details.json`, and `comparison/` contains `comparison.csv`, long-form
+`daily_pnl.csv`, and `cumulative_pnl.png`. This matches the intraday run layout.
+The daily engine records
+completed trades rather than intraday fill events, so it does not produce a
+separate `fills.csv`.
+`run_trading.py --compare-widths` runs directional strategies once, then both
+market makers for each value. It applies the values to `uncertainty_multiplier`
+for `market_maker` and `mm_width_gamma` for `mm_passive`; those controls have
+different meanings, so compare widths within each strategy. Width-specific
+scenario results are saved in separate folders.
 
 ## Alpaca minute-bar backtest
 
@@ -141,7 +156,10 @@ open at expiry is settled physically at intrinsic value.
 Every simulation command creates
 `outputs/intraday_runs/<YYYYMMDD_HHMMSS_microseconds>/`. Each scenario saves
 `daily.csv`, `trades.csv`, `signals.csv`, `fills.csv`, and `summary.json` in a
-strategy-specific subfolder there. The `comparison/` subfolder contains
+strategy-specific subfolder there. The run root also contains `run_details.json`.
+The daily and intraday runners share output helpers in `trading/run_output.py`
+for scenario files, comparison CSVs, and the cumulative P&L graph. The
+`comparison/` subfolder contains
 `comparison.csv`, long-form `daily_pnl.csv`, and `cumulative_pnl.png`. The
 comparison includes the
 configured starting capital, total return, geometric annualized return, and

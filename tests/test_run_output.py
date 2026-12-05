@@ -10,6 +10,7 @@ from forecasting import context_sweep
 from forecasting.feature_engineering import FeatureSet
 from forecasting.run_output import create_run_dir, write_run_details
 from forecasting.visualization import calibration, forecast_vs_actual
+from main import _export_trading_forecast
 
 
 def test_example_sweep_config_only_passes_context_fields_as_base():
@@ -20,6 +21,25 @@ def test_example_sweep_config_only_passes_context_fields_as_base():
 
     assert config["holdout_start"] == "2024-01-01"
     ContextSpec().with_(**config["base"])
+
+
+def test_forecast_export_writes_the_trading_input_csv(tmp_path):
+    forecasts = pd.DataFrame(
+        {
+            "loc": [-3.0, -3.1],
+            "scale": [0.2, 0.25],
+            "df": [10.0, 10.0],
+            "y": [-3.2, -2.9],
+            "iv": [0.2, 0.21],
+        },
+        index=pd.date_range("2024-01-01", periods=2, name="date"),
+    )
+
+    path = _export_trading_forecast(forecasts, 21, output_dir=tmp_path)
+    restored = pd.read_csv(path, index_col="date", parse_dates=True)
+
+    assert path == tmp_path / "bayes_forecasts_h21.csv"
+    pd.testing.assert_frame_equal(restored, forecasts, check_freq=False)
 
 
 def test_run_directories_are_unique_and_details_are_json(tmp_path):
