@@ -1,203 +1,149 @@
-# trading/ : delta-hedged single-call volatility strategies (simulation only)
+# Trading simulations
 
-Separate from `forecasting/` (the learned model) and `options/` (Black-Scholes, chain, Greeks). No straddles.
+This package consumes out-of-sample forecasts and simulates single-call,
+delta-hedged volatility strategies. It contains two different engines:
 
-The strategy descriptions below initially refer to the daily `run_trading.py`
-engine. The intraday `run_intraday.py` strategies use a separate minute-bar
-simulation, described in their own section.
+* `run_trading.py`: daily snapshots, using synthetic Black-Scholes quotes or
+  the supplied Bloomberg option history.
+* `run_intraday.py`: minute-bar simulation using Alpaca SPY and option trade
+  bars.
 
-* **Long vol** = BUY one call (fill at ask), SHORT `delta*100*n` shares. **Short vol** = SELL the call (fill at bid), BUY the shares.
-* Hedge is recomputed daily from `options.black_scholes.bs_greeks` at the smile IV and rebalanced when off by >= `hedge_min_shares`.
-* Signal (`signal.py`): `P(RV^2 > (IV+m)^2) >= conf_long` -> long; `P(RV^2 < (IV-m)^2) >= conf_short` -> short.
-  `m` = quoted half-spread (vol) + `margin_vol_pts`. This equals "market IV is outside our confidence band", so the band
-  (q10..q90 vol, in the signals CSV as `vol_lo/vol_hi`) is also a two-sided vol quote whose width is our uncertainty.
-* **Safety skew**: `conf_short (0.85) > conf_long (0.80)`; short vega cap = `max_short_vega_frac` (0.5) x long cap.
-* **Position awareness**: `inventory_skew` shifts the confidence bar by net vega / cap (long inventory makes more longs harder, shorts easier);
-  sizing = vega budget left on that side x confidence `(P-conf)/(1-conf)`.
-* **`market_maker`**: quotes both sides around the forecast median vol. Half-width is
-  `max(min_quote_half_spread_vol_pts, uncertainty_multiplier * (vol90 - vol10) / 2)`;
-  inventory skews the center to lean back toward flat. A buy is simulated when the observed
-  market ask IV is at/below our bid IV; a sell when the market bid IV is at/above our ask IV.
-  Fills are booked at our theoretical limit price. This daily-snapshot crossing proxy does not
-  model queue position, intraday order paths, or adverse selection and is not proof of passive fills.
-  Gross vega is capped by `max_gross_vega` as well as the existing net/side limits.
-  Daily close hedging keeps delta approximately neutral; it is not intraday gamma scalping.
-* **Calibration**: raw intervals were too wide (80% covered ~91%). `interval_scale='auto'` rescales predictive width using ONLY outcomes known
-  at the time (rows j <= i-h). `--set interval_scale=1.0` uses the raw model.
-* Costs: option spread (cross bid/ask), $0.65/contract, hedge shares `hedge_cost_bps`. Equity is marked at mid, so costs show up when incurred.
-* Per-day P&L attribution in `daily.csv`: `pnl_delta` (option delta + hedge), `pnl_gamma`, `pnl_theta`, `pnl_vega`, `pnl_expiry`, `pnl_resid`, costs. Tested to reconcile to equity change.
-  `trades.pnl_est` is an ideal-delta-hedged option estimate and does not allocate actual hedge P&L/costs per trade; use portfolio equity for realized strategy performance.
+Neither command connects to a broker or places paper/live orders. Do not treat
+simulated fills, capital utilization, or returns as broker execution, margin,
+or buying-power estimates.
 
-* **`mm_passive`** (recommended structure; see docs/STRATEGY_REPORT.md): quotes at the market, widened by relative forecast uncertainty,
-  ask side extra-wide under stress, center = market mid (model weight 0 by default), inventory skew, FIFO netting of opposite fills,
-  delta hedged with shares. Fill model is an ASSUMPTION (`mm_fill_prob`, `mm_adverse_vol_pts`): its P&L is spread capture, not forecast skill.
-  Sweeps: `python -m trading.sweep adverse|fill|spread|width|inventory|weight`. Diagnostics: `python -m trading.diagnose`.
-* Kill switch: halts new trades for `halt_days` after a `dd_kill` drawdown and re-baselines the peak when the halt ends; `max_total_loss` is a permanent stop.
+## Strategies
 
-## Run
-```
-python main.py forecast --horizon 21                  # once: writes outputs/tables/bayes_forecasts_h21.csv
-python run_trading.py --mode synthetic --compare      # directional baselines plus market_maker
-python run_trading.py --mode synthetic --compare-widths 0.1 0.25 0.5 1.0
-python run_trading.py --mode real --compare-widths 0.1 0.25 0.5 1.0
-python run_trading.py --mode synthetic --strategy market_maker --set uncertainty_multiplier=1.0
-python run_trading.py --mode real --compare
-python run_trading.py --mode synthetic --strategy prob --set conf_long=0.7 --set conf_short=0.8 --set interval_scale=1.0
-python -m pytest tests/test_trading_engine.py -q
-```
-Each `run_trading.py` invocation saves to
-`outputs/trading_runs/<YYYYMMDD_HHMMSS_microseconds>/`. Scenario subfolders
-use the scenario name and effective date range, and contain `daily.csv`,
-`trades.csv`, `signals.csv`, and `summary.json`; the run root contains
-`run_details.json`, and `comparison/` contains `comparison.csv`, long-form
-`daily_pnl.csv`, and `cumulative_pnl.png`. This matches the intraday run layout.
-The daily engine records
-completed trades rather than intraday fill events, so it does not produce a
-separate `fills.csv`.
-`run_trading.py --compare-widths` runs directional strategies once, then both
-market makers for each value. It applies the values to `uncertainty_multiplier`
-for `market_maker` and `mm_width_gamma` for `mm_passive`; those controls have
-different meanings, so compare widths within each strategy. Width-specific
-scenario results are saved in separate folders.
+Both runners support `prob`, `point`, `market_maker`, `mm_passive`,
+`always_short`, and `always_long`.
 
-## Alpaca minute-bar backtest
+* **`prob`** uses the forecast distribution to estimate
+  `P(RV^2 > (IV + m)^2)` and `P(RV^2 < (IV - m)^2)`. It enters when configured
+  confidence thresholds are met; size depends on confidence and available
+  vega limits.
+* **`point`** compares the forecast point estimate with market IV, subject to
+  the configured `point_delta` edge.
+* **`always_short` / `always_long`** are directional baselines.
+* **`market_maker`** quotes both sides around forecast-derived fair volatility.
+  Inventory skews the quote center back toward flat.
+* **`mm_passive`** differs by engine. In the daily engine it uses the legacy
+  market-IV-centered `mm_quote` rule, adjusted by forecast uncertainty and
+  inventory; `mm_model_weight` controls how far the forecast can move its
+  center and defaults to zero. In the intraday engine it shares the
+  forecast-centered simulated-book quote with `market_maker`, but is post-only
+  and does not take liquidity when posting.
 
-The separate `run_intraday.py` workflow uses historical Alpaca SPY and standard-call
-minute bars; it does not place live or paper orders. It selects a roughly 45-DTE ATM
-call using that session's first regular-hours SPY bar, uses the previous session's
-forecast for signals, and schedules fills no earlier than a later minute. Delta
-hedges are also scheduled for a later minute.
+The model forecasts **future realized volatility**, not option implied
+volatility. Treating forecast volatility as fair IV is an assumption; tenor
+mismatch and the variance risk premium can affect the edge. For model details,
+see the [forecasting guide](../forecasting/README.md).
+
+## Daily backtest
+
+The daily engine processes a daily close, marks options at mid, simulates
+option execution costs and re-hedges SPY shares at the close. It is not an
+intraday gamma-scalping simulator. P&L attribution is recorded in `daily.csv`;
+completed positions are in `trades.csv`. Use portfolio equity for strategy
+performance: per-trade `pnl_est` is an ideal-delta-hedged option estimate and
+does not allocate actual hedge P&L and costs to each trade.
 
 ```bash
-python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare
-python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare-widths 0.1 0.25 0.5 1.0
-python run_intraday.py --download-only --start 2025-01-01 --end 2025-06-30
-python run_intraday.py --strategy market_maker --set mm_uncertainty_multiplier=1.5
-python run_intraday.py --strategy market_maker --compare-exercise-styles
-python run_intraday.py --strategy market_maker --exercise-style european
-python run_intraday.py --compare-widths 0.1 0.25 0.5 1.0 --compare-exercise-styles
-python -m pytest tests/test_alpaca_history.py tests/test_intraday_engine.py -q
+python main.py forecast --horizon 21
+python run_trading.py --mode synthetic --compare
+python run_trading.py --mode synthetic --compare-widths 0.1 0.25 0.5 1.0
+python run_trading.py --mode real --compare-widths 0.1 0.25 0.5 1.0
+python run_trading.py --mode synthetic --strategy prob --set conf_long=0.7 --set conf_short=0.8
+python -m pytest tests/test_trading_engine.py tests/test_run_trading.py -q
 ```
 
-By default it uses a recent complete six-month cache when available; otherwise
-it requests six months through the latest completed weekday. All Alpaca minute
-bar requests reject same-day and future end dates. It uses the IEX stock feed
-and Alpaca's indicative options feed, and caches CSVs under the ignored
-`data/alpaca_intraday/` directory. Add `APCA_API_KEY_ID` and
-`APCA_API_SECRET_KEY` to the ignored `.env` file before downloading. Reusing a
-valid cache does not make an options-data request. A first download, refresh, or
-requested range outside the cache requires Alpaca options-data access, including
-a signed OPRA agreement. Use `--refresh-data` to replace the cache. Each
-simulation command saves all results under one timestamped folder in
-`outputs/intraday_runs/`.
+`--compare-widths` runs directional baselines once, then both market makers
+for every requested value. In the daily engine, values map to
+`uncertainty_multiplier` for `market_maker` and `mm_width_gamma` for
+`mm_passive`; these controls have different meanings, so compare widths within
+each strategy.
 
-### Intraday simulated-book market making (`market_maker`, `mm_passive`)
+* `synthetic` generates Black-Scholes prices using SPY's daily implied
+  volatility, a flat term structure, and a configured spread. These are
+  modeled prices, **not historical option P&L**.
+* `real` uses the supplied Bloomberg option quotes. The files cover a limited
+  set of strikes for one expiry (2027-01-15), so this is not a rolling
+  30–45-DTE option backtest. The traded contract can be far-dated, and the
+  signal's realized-volatility horizon may not match the option tenor.
 
-* **`prob`** uses the forecast distribution: it buys or sells volatility only
-  when the modeled probability clears the corresponding confidence threshold.
-  Position sizing grows with confidence. **`point`** instead compares one
-  point forecast of fair volatility with market IV, requiring the configured
-  `point_delta` edge; it does not use probability thresholds. These are
-  directional strategies, not two-sided market makers.
-* **`market_maker`** continuously quotes both sides around modeled fair vol,
-  with width increasing as forecast uncertainty increases. It can immediately
-  trade at the estimated market bid/ask if a newly posted quote is marketable.
-  **`mm_passive`** uses the same forecast-centered, uncertainty-scaled quote
-  book, but is post-only and will not take liquidity when posting.
-* `mm_uncertainty_multiplier` controls the intraday width sensitivity for both
-  market makers; `min_quote_half_spread_vol_pts` sets the minimum half-width.
-  `--compare-widths` runs `prob`, `point`, `always_short`, and `always_long`
-  once each, plus both market makers at every requested multiplier. History is
-  loaded/downloaded once per command and reused across those simulations.
-* SPY options are American-style. Intraday CLI runs default to American pricing
-  with a Cox-Ross-Rubinstein tree; `--exercise-style european` selects
-  Black-Scholes instead. `--compare-exercise-styles` runs each planned scenario
-  under both styles on the same bars and assumptions, with each style's own
-  implied volatility, Greeks, and model-generated quote/mark prices. This can
-  be combined with `--compare` or `--compare-widths`. The configured style is
-  written to each run's summary and comparison table.
+Each invocation creates one timestamped directory under
+`outputs/trading_runs/`. Scenario folders contain `daily.csv`, `trades.csv`,
+`signals.csv`, and `summary.json`. The run root has `run_details.json`; its
+`comparison/` folder contains the scenario comparison, long-form daily P&L,
+and cumulative-P&L plot. The daily engine records completed trades rather
+than intraday fill events, so it has no separate `fills.csv`.
 
-Quotes rest in a simulated order book across minute bars. The event order is
-deliberate: already-resting quotes are checked against each new bar before the
-engine posts or reprices quotes using that bar. Thus a prior quote that crosses
-fills first; a newly submitted marketable quote instead fills immediately at the
-estimated data bid/ask. A quote cannot fill from the same bar that created it.
+## Intraday Alpaca backtest
 
-* A later bar trading through a resting limit fills at our limit; if it opens
-  through the limit, the fill uses the bar open. Touch-only fills use
-  `mm_touch_fill_prob`.
-* Each bar's shared fill budget is `max(1, floor(volume * mm_participation))`
-  contracts, allocated in order time priority. Unchanged quotes keep their
-  priority; significant price or size changes cancel and replace. DAY orders
-  are cancelled at session end.
-* `mm_passive` is post-only. Both strategies use uncertainty-scaled widths,
-  inventory skew, vega limits, and a gamma cap. Opposite fills net FIFO against
-  existing inventory before opening new exposure.
-* `fills.csv` records fill time, source, age, price, reference, limit, and size;
-  the summary reports fills and book activity.
-* Options are no longer opened or quoted within `expiry_exit_sessions` (default
-  2 trading sessions) of expiration. This stops extending inventory; it does
-  not lock positions in place. Existing positions get exit orders, which retry
-  if option bars are temporarily unavailable. If option bars are missing,
-  positions are marked using the selected pricing model at their last observed
-  IV; these are valuation marks only, never fill prices.
-  `modeled_option_marks` in `daily.csv` and `summary.json` counts reliance on
-  these marks. Any position still open at expiration is
-  settled at intrinsic value using the equivalent physical call assignment
-  (shares at strike), and the mark-to-settlement adjustment is reported as
-  `pnl_expiry`. These modeled marks do not replace missing historical quotes.
+The intraday engine uses historical SPY and standard-call minute bars, selects
+a roughly 45-DTE call, uses daily forecasts for signals, and schedules orders
+so they cannot fill on the bar that generated them. SPY options are American;
+American pricing is the default, with a European-pricing comparison available.
 
-The American tree uses the continuous dividend yield available in
-`market_daily.csv`; that input is a trailing estimate, not a dated cash-dividend
-schedule. The American run therefore values early-exercise rights but does not
-reconstruct exact ex-dividend exercise/assignment events. Any position still
-open at expiry is settled physically at intrinsic value.
+```bash
+python run_intraday.py --compare-widths 0.1 0.25 0.5 1.0
+python run_intraday.py --start 2025-01-01 --end 2025-06-30 --compare
+python run_intraday.py --download-only --start 2025-01-01 --end 2025-06-30
+python run_intraday.py --strategy market_maker --compare-exercise-styles
+python run_intraday.py --compare-widths 0.1 0.25 0.5 1.0 --compare-exercise-styles
+python -m pytest tests/test_alpaca_history.py tests/test_intraday_engine.py tests/test_sim_book.py -q
+```
 
-Every simulation command creates
-`outputs/intraday_runs/<YYYYMMDD_HHMMSS_microseconds>/`. Each scenario saves
-`daily.csv`, `trades.csv`, `signals.csv`, `fills.csv`, and `summary.json` in a
-strategy-specific subfolder there. The run root also contains `run_details.json`.
-The daily and intraday runners share output helpers in `trading/run_output.py`
-for scenario files, comparison CSVs, and the cumulative P&L graph. The
-`comparison/` subfolder contains
-`comparison.csv`, long-form `daily_pnl.csv`, and `cumulative_pnl.png`. The
-comparison includes the
-configured starting capital, total return, geometric annualized return, and
-annualized Sharpe ratio. Sharpe is computed from daily equity returns with a
-zero risk-free rate and the conventional `sqrt(252)` annualization factor;
-annualized return is CAGR using 252 trading sessions per year.
-Daily results and summaries also report gross marked exposure (absolute option
-values plus absolute SPY hedge notional) and long-position value (long options
-and long SPY shares only), each in dollars and as a percentage of starting
-capital. Maxima and averages are computed across minute bars and summarized
-per session in `daily.csv`; these are exposure measures, not broker margin or
-cash reserved for short positions.
-While simulations run, the terminal shows the current scenario, processed
-minute bars, elapsed time, and estimated remaining time for the full comparison.
-Scalar American-tree and European pricing results are cached in memory and reused
-across scenarios in the same command when their pricing inputs match. The cache
-is bounded and is not retained between separate command invocations.
+Without explicit dates, the runner uses a recent complete six-month cache if
+available; otherwise it requests six months through the latest completed
+weekday. The default stock feed is IEX. Data is cached in
+`data/alpaca_intraday/`; a valid matching cache avoids a new download. A first
+download, refresh (`--refresh-data`), or uncovered date range needs Alpaca
+credentials and access to options data, including any required OPRA agreement.
+`--download-only` fetches or validates history without running strategies.
 
-The configured starting capital is the simulation's initial equity, not a
-broker margin estimate. Buying power and margin are not modeled, so actual
-capital requirements—especially for short calls—cannot be inferred from these
-backtests.
+Each run is saved under one timestamped folder in `outputs/intraday_runs/`.
+Scenario folders contain `daily.csv`, `trades.csv`, `signals.csv`, `fills.csv`,
+and `summary.json`; the run root contains `run_details.json` and a
+`comparison/` folder with comparison tables and a cumulative-P&L plot.
 
-This remains an approximation, not a full market simulation or evidence of
-trading performance. Alpaca option minute bars are trade OHLC, not historical
-bid/ask quotes, so the engine estimates the current bid/ask using
-`--option-half-spread-bps`. It cannot model queue position, hidden liquidity,
-market impact, or adverse selection beyond the observed bar. Delta hedging and
-costs are simulated, and buying power/margin are not modeled. In particular,
-short-call results are not a capital-feasibility estimate.
+### Intraday execution assumptions
 
-## Two modes (do not mix them up)
-* `synthetic`: BS prices at the day's 30d SPY IV +/- `syn_half_spread_vol_pts`, 45-DTE ATM call, 2019-2026. A MODEL; never call it historical option P&L.
-  Flat term structure and no skew mean it cannot capture IV moves on the specific option; vega P&L here is just the 30d IV changing.
-* `real`: the Bloomberg contracts (one expiry, 2027-01-15, 46-847 DTE). The call nearest the forward within `max_moneyness` is traded,
-  so it is far-dated for most of the sample (vega-dominated, low gamma). Signal still compares the 21d forecast with 30d SPY IV: tenor mismatch.
+The simulated book in [`sim_book.py`](sim_book.py) models persistent DAY
+orders, but fills are inferred from trade OHLC bars rather than historical
+quotes or queue data:
 
-## Paper trading
-Paper and live order submission are out of scope for this historical-backtest
-workflow. `run_intraday.py` downloads historical data and simulates fills; it
-does not connect to a brokerage account or place orders.
+* A resting order is eligible only against a later bar. Trading through the
+  limit fills at the limit; an opening gap through it fills at the bar open.
+  A touch-only fill uses `mm_touch_fill_prob`.
+* Fills are partially limited by `floor(bar volume * mm_participation)` with
+  at least one contract of capacity, shared among eligible orders in time
+  priority. Significant repricing loses priority; DAY orders are cancelled
+  at session end.
+* A newly posted marketable `market_maker` quote can fill immediately at an
+  estimated data bid/ask. `mm_passive` is post-only. Opposite market-making
+  fills net against existing inventory FIFO.
+* The estimated option bid/ask is derived from the last trade and
+  `--option-half-spread-bps`. Missing option bars may result in model-based
+  valuation marks at the last observed IV; these marks are not fill prices.
+* Near-expiry entries/quotes are stopped according to `expiry_exit_sessions`.
+  Positions remaining at expiration are settled at intrinsic value using
+  physical call assignment assumptions.
+
+The American pricing tree uses a continuous dividend-yield estimate, not a
+dated cash-dividend schedule. The simulator does not model queue position,
+hidden liquidity, market impact, or broker buying power/margin. Its fill and
+short-call capital assumptions therefore remain approximate.
+
+The run summary reports gross marked exposure and long-position value in
+dollars and as percentages of configured starting capital, including maximum
+and average utilization. These are exposure metrics, **not** funds reserved,
+maintenance margin, or capital required to carry a short option.
+
+## Interpreting results
+
+Six months of minute bars is a historical backtest over that sample, but
+execution remains modeled. More historical periods improve regime coverage;
+historical quote and order-book data would be needed to model spreads, queue
+priority, and fills more directly. Compare runs only after checking their
+configuration, dates, input data, and output manifests. A matching date range
+alone does not guarantee identical underlying cached bars.

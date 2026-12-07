@@ -1,47 +1,78 @@
-# Handoff notes (for another model / future you)
+# Development handoff
 
-## State
-Stage 1 complete: data -> features -> Bayesian walk-forward forecaster -> evaluation -> sweeps. 12 tests pass.
-Run `python -m pytest -q` before changing anything; `test_prediction_truncation_invariant` is the leakage guard.
+## Current project state
 
-## Conventions that must not break
-1. Everything a model sees at row *t* is observable at close of *t*. Targets are forward-looking and NaN for the last `h` rows.
-2. Training at forecast index *i* uses only rows `j <= i - horizon` (embargo). Keep this in any new model.
-3. Vol quantities are annualized, in **decimals** (0.17 = 17%). Model works in **log annualized variance**.
-4. Mean-variance forecast `exp(loc + sd^2/2)` is for QLIKE; median `exp(loc)` is for log-scale errors. `evaluation.py` documents this.
-5. Never forward-fill option prices; never present synthetic (Black-Scholes) P&L as historical trading results.
+The repository includes Bloomberg daily-data processing, a Bayesian
+walk-forward realized-volatility forecaster, option-pricing utilities, a daily
+options backtester, and an Alpaca minute-bar backtester. The trading workflows
+are historical simulations only; the `IBKRBroker` in `trading/broker.py` is a
+stub, and no command submits paper or live orders.
 
-## Interfaces the next stages should use
-```python
-from src.feature_engineering import build_features      # FeatureSet(X, ctx, y, iv, fwd_vol, spec)
-from src.walkforward import walk_forward_bayes, fit_at, explain_latest
-from src.bayesian_model import predict_nig, prob_exceed  # prob_exceed(loc, scale, df, log(IV**2)) = P(RV^2 > IV^2)
-bp = walk_forward_bayes(fs)   # DataFrame[loc, scale, df, y, iv] indexed by forecast date (out-of-sample)
+Start with the root [README](../README.md) for the project map and limitations.
+The [forecasting guide](../forecasting/README.md) documents the NIG model,
+target, and evaluation. The [trading guide](../trading/README.md) documents
+both simulation engines and their execution assumptions.
+
+## Typical workflow
+
+```bash
+python -m pip install -r requirements.txt
+python main.py build-data
+python main.py validate
+python main.py forecast --horizon 21
+python run_trading.py --mode synthetic --compare-widths 0.1 0.25 0.5 1.0
+python run_intraday.py --compare-widths 0.1 0.25 0.5 1.0
+python -m pytest -q
 ```
-Signal rule to implement next: long vol if `P(RV^2 > (IV+m)^2) > conf`, short if `P(RV^2 < (IV-m)^2) > conf`, where `m` is a
-cost margin in vol points. Compare against point-forecast rules (`f > IV*(1+delta)`) from the benchmarks, to show whether
-*uncertainty* adds value beyond the point forecast.
 
-## Options layer and planned next stages
-Options pricing is implemented in `options/black_scholes.py`; `options/chain.py` builds the enriched chain and selects a single valid call nearest the forward, without requiring a put.
+`build-data` expects Bloomberg workbooks under `data/raw/`. A forecast run saves
+its detailed results under `outputs/runs/` and publishes
+`outputs/tables/bayes_forecasts_h{horizon}.csv` for the daily and intraday
+trading runners. A sweep does not publish a selected trial automatically.
+Intraday history is cached under `data/alpaca_intraday/`; first downloads or
+refreshes require Alpaca credentials and appropriate options-data access.
 
-1. `signal_generation.py`: rules above; threshold sensitivity.
-2. `backtester.py`: one engine for a **long call + short underlying** gamma scalp, with two quote sources:
-   *synthetic* (BS at SPY IV +/- half-spread) over 2017-2026, and *real* (the 8 contracts). Select a valid call
-   nearest the forward without requiring a put; hedge with `-call_delta * multiplier` shares and rebalance daily.
-   Use non-overlapping trades held `h` days; report P&L attribution (delta/gamma/theta/vega/residual) and costs.
-3. Use historical option quote/trade data to refine passive-fill and adverse-selection assumptions.
+Each trading invocation creates a timestamped run directory containing
+scenario results, `run_details.json`, and comparison artifacts. Do not remove
+or overwrite another run when investigating results; use the recorded
+configuration, dates, and cached input files to reproduce it.
 
-## Known limitations / honest findings so far
-* Implied vol is a very strong baseline. At the tenor-matched horizon (21d) the Bayes model ties it on log-scale error and
-  is slightly worse on QLIKE; its advantage is calibrated uncertainty, not a more accurate point forecast.
-* Decay (`half_life`) and short rolling windows hurt out-of-sample; expanding windows were best on both periods.
-* Sweep winner on `sel_*` did not hold up on `hold_*`; treat single-context "wins" skeptically.
-* Forecasts begin ~late 2018 (SPY IV starts Dec 2016 + 252d drawdown + `min_train=500`).
+## Invariants to preserve
 
+1. The target at date `t` uses returns after `t`; it must not enter the
+   information set at `t`.
+2. At forecast index `i`, training must exclude unfinished forward targets:
+   only rows `j <= i - horizon` are eligible. Preserve this embargo in
+   training, calibration, and model selection.
+3. Volatility values are annualized decimals; the learning target is log
+   annualized realized variance.
+4. Do not forward-fill option prices. Model-based marks for missing intraday
+   bars are valuation-only and must never be treated as fills.
+5. Keep synthetic Black-Scholes results labeled as modeled prices, not
+   historical option performance.
+6. Minute-bar simulated fills, utilization metrics, and configured starting
+   capital are not broker execution, margin, or buying-power estimates.
+7. Forecasts predict realized volatility, not implied volatility. Any use of
+   forecast volatility as option fair IV must be treated as an assumption,
+   with tenor mismatch and variance risk premium considered.
 
-## Update 2026-12-02 (market-maker stage)
-* `trading/mm.py` + `strategy=mm_passive`: passive, delta-neutral vol quoting. Diagnosis and results: `docs/STRATEGY_REPORT.md`.
-* Finding: forecast adds no edge over IV (probabilities flat vs outcomes, corr +0.02). `mm_model_weight` must stay 0.
-* `mm_passive` P&L is assumed spread capture; the historical simulator does not model queue position or adverse selection.
-* Engine fixes: kill-switch reset, hard stop, FIFO netting for mm_passive.
+## Reproducibility and interpretation
+
+The current data manifest records request settings and coverage but does not
+guarantee a content-addressed snapshot of every downloaded bar. The Alpaca
+cache can be refreshed in place; therefore equal start/end dates alone do not
+prove that two runs used identical data. Preserve or hash input files when
+reproducibility across code or data revisions is required.
+
+For P&L comparisons, first verify scenario configuration, exercise style,
+effective date range, and actual input bars. Daily and intraday engines have
+different fill and timing assumptions, so their outputs are not expected to
+match exactly. The intraday book is closer to an order-lifecycle simulation,
+but it still infers fills from trade bars and lacks queue, NBBO, market impact,
+and broker buying-power data.
+
+Run focused tests for the changed component, then the full suite when
+appropriate. The regression test
+`test_prediction_truncation_invariant` guards forecast leakage. No code change
+should be considered validated based only on documentation or a CLI starting
+successfully; exercise the relevant test or run path.
